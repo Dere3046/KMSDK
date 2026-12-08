@@ -60,14 +60,14 @@ static bool sc_exiting_gate;
 #define SC_PROBE_INSNS 32
 
 /*
- * tbnz or tbz, the opcode sits in 31:24 with its low bit selecting the taken
- * sense, the bit position sits in 23:19
+ * tbz or tbnz, bit 31 must be clear for a low bit number, the low five bits
+ * of the bit position sit in 23:19
  */
-#define SC_ARM64_BIT_BRANCH_OPC 0x36000000
-#define SC_ARM64_BIT_BRANCH_MASK 0x7e000000
-#define SC_ARM64_BIT_POS_MASK 0x1f
+#define SC_ARM64_BIT_BRANCH_OPC 0x36000000U
+#define SC_ARM64_BIT_BRANCH_MASK 0xfe000000U
+#define SC_ARM64_BIT_POS_MASK 0x1fU
 
-static bool sc_has_exiting_gate(const unsigned long *insn, u32 count)
+static bool sc_has_exiting_gate(const u32 *insn, u32 count)
 {
 	u32 i;
 
@@ -98,7 +98,7 @@ static __nocfi int sc_call_lookup_size(unsigned long addr,
 static void sc_probe_release_shape(unsigned long addr)
 {
 	unsigned long size = 0;
-	unsigned long insn[SC_PROBE_INSNS];
+	u32 insn[SC_PROBE_INSNS];
 	u32 count;
 
 	if (!addr || !sc_sym.copy_from_kernel_nofault)
@@ -155,12 +155,14 @@ int seccomp_init(const struct seccomp_cfg *cfg)
 	} else {
 		ret = ti_init(&res);
 		if (ret)
-			return ret;
+			goto err_exit;
 		sc_btf = ti_base();
 		sc_ti_owner = true;
 	}
-	if (!sc_btf)
-		return -ENODATA;
+	if (!sc_btf) {
+		ret = -ENODATA;
+		goto err_exit;
+	}
 
 	/*
 	 * Only the filter cache needs runtime offsets, every task and seccomp
@@ -168,11 +170,13 @@ int seccomp_init(const struct seccomp_cfg *cfg)
 	 * kernel whose BTF does not carry the filter layout is refused rather
 	 * than served with a guessed offset.
 	 */
-	if (sc_read_member(sc_btf, "seccomp_filter", "cache",
-			   &sc_geo.off_filter_cache) ||
-	    sc_read_member(sc_btf, "action_cache", "allow_native",
-			   &sc_geo.off_cache_allow_native))
-		return -ENODATA;
+	if (!sc_read_member(sc_btf, "seccomp_filter", "cache",
+			    &sc_geo.off_filter_cache) ||
+	    !sc_read_member(sc_btf, "action_cache", "allow_native",
+			    &sc_geo.off_cache_allow_native)) {
+		ret = -ENODATA;
+		goto err_exit;
+	}
 	sc_geo.ok = true;
 
 	sc_sym.filter_release = (void *)cfg->resolve("seccomp_filter_release");
@@ -180,11 +184,17 @@ int seccomp_init(const struct seccomp_cfg *cfg)
 		(void *)cfg->resolve("copy_from_kernel_nofault");
 	sc_sym.lookup_size_offset =
 		(void *)cfg->resolve("kallsyms_lookup_size_offset");
-	if (!sc_sym.filter_release || !sc_sym.copy_from_kernel_nofault)
-		return -ENOSYS;
+	if (!sc_sym.filter_release || !sc_sym.copy_from_kernel_nofault) {
+		ret = -ENOSYS;
+		goto err_exit;
+	}
 
 	sc_probe_release_shape((unsigned long)sc_sym.filter_release);
 	return 0;
+
+err_exit:
+	seccomp_exit();
+	return ret;
 }
 
 void seccomp_exit(void)
@@ -234,26 +244,16 @@ static struct task_struct *sc_shape_alloc(struct task_struct *tsk)
 	return shape;
 }
 
-static void sc_detach_real(struct task_struct *tsk,
-			   struct sighand_struct *sighand)
-{
-	spin_lock_irq(&sighand->siglock);
-	tsk->seccomp.filter = NULL;
-	spin_unlock_irq(&sighand->siglock);
-}
-
 /*
- * The release routine reads the seccomp state of the task it receives and
- * takes the siglock of that task. A task without a sighand is the contract of
- * the older shape, the real sighand and the gate flag are the contract of the
- * newer one, and both fields have to be in place before the routine runs
- * because the routine takes that lock itself. A copy of the task carries them
- * across, so the real task stays untouched apart from the detach below.
+ * the filter reference is detached from the real task under its siglock, then
+ * handed to a private task copy. the older release shape expects no sighand,
+ * the newer one takes the siglock itself and requires the exiting flag.
  */
-static int sc_release_saved(struct task_struct *tsk, void *filter)
+static int sc_release_saved(struct task_struct *tsk, bool disable)
 {
 	struct sighand_struct *sighand;
 	struct task_struct *shape;
+	void *filter;
 
 	sighand = sc_task_sighand(tsk);
 	if (!sighand)
@@ -263,22 +263,25 @@ static int sc_release_saved(struct task_struct *tsk, void *filter)
 	if (!shape)
 		return -ENOMEM;
 
-	/*
-	 * The older shape detaches the filter of the real task under its own
-	 * siglock and expects to find it there, the newer shape takes the
-	 * siglock itself and detaches the filter of the task it receives. The
-	 * reference travels into the copy and the real task is cleared under
-	 * the lock for the older shape, so both shapes consume the reference
-	 * exactly once. The copy keeps its own seccomp state clear until the
-	 * filter is placed in it, which keeps the newer shape's null check away
-	 * from the reference.
-	 */
+	spin_lock_irq(&sighand->siglock);
+	filter = tsk->seccomp.filter;
+	if (filter || disable) {
+		clear_bit(TIF_SECCOMP, &task_thread_info(tsk)->flags);
+		tsk->seccomp.mode = 0;
+		atomic_set(&tsk->seccomp.filter_count, 0);
+		tsk->seccomp.filter = NULL;
+	}
+	spin_unlock_irq(&sighand->siglock);
+	if (!filter) {
+		kfree(shape);
+		return 0;
+	}
+
 	if (sc_exiting_gate) {
 		shape->flags |= PF_EXITING;
 		shape->sighand = sighand;
 	} else {
 		shape->sighand = NULL;
-		sc_detach_real(tsk, sighand);
 	}
 	shape->seccomp.filter = filter;
 
@@ -287,81 +290,28 @@ static int sc_release_saved(struct task_struct *tsk, void *filter)
 	return 0;
 }
 
-static void sc_reset(struct task_struct *tsk)
-{
-	struct sighand_struct *sighand;
-
-	sighand = sc_task_sighand(tsk);
-	if (!sighand)
-		return;
-
-	/*
-	 * TIF_SECCOMP is the arm64 gate of the work loop, the generic entry
-	 * mask of another architecture is not reachable from a module because
-	 * the kernel config that selects it is not part of the module header
-	 * set. The bit of the addressed task is cleared, not the bit of the
-	 * caller, and the siglock that guards the mode and filter fields below
-	 * is held across it.
-	 */
-	spin_lock_irq(&sighand->siglock);
-	clear_bit(TIF_SECCOMP, &task_thread_info(tsk)->flags);
-	tsk->seccomp.mode = 0;
-	atomic_set(&tsk->seccomp.filter_count, 0);
-	tsk->seccomp.filter = NULL;
-	spin_unlock_irq(&sighand->siglock);
-}
-
 int seccomp_disable_current(void)
 {
-	void *filter;
-	int ret;
-
 	if (!sc_geo.ok || !sc_sym.filter_release)
 		return -ENODATA;
 	if (!current->sighand)
 		return 0;
 
-	/*
-	 * The filter goes first. kernel/seccomp.c detaches the tree before it
-	 * drops the mode, so no window exists in which a mode still asks for a
-	 * filter whose pointer is already gone. The mode, the count and the
-	 * thread flag follow in sc_reset.
-	 */
-	filter = current->seccomp.filter;
-	if (filter) {
-		ret = sc_release_saved(current, filter);
-		if (ret)
-			return ret;
-	}
-	sc_reset(current);
-	return 0;
+	return sc_release_saved(current, true);
 }
 
 /*
- * The kernel entry of the same job is a void function of one task, this name
- * stays clear of it so the two can never be confused at a call site.
+ * the kernel entry of the same job is a void function of one task, this name
+ * stays clear of it so the two can never be confused at a call site
  */
 int sc_filter_release(struct task_struct *tsk)
 {
-	void *filter;
-	int ret;
-
 	if (!tsk)
 		return -EINVAL;
 	if (!sc_geo.ok || !sc_sym.filter_release)
 		return -ENODATA;
-	if (!sc_task_sighand(tsk))
-		return -EINVAL;
 
-	filter = tsk->seccomp.filter;
-	if (!filter)
-		return 0;
-
-	ret = sc_release_saved(tsk, filter);
-	if (ret)
-		return ret;
-	sc_reset(tsk);
-	return 0;
+	return sc_release_saved(tsk, false);
 }
 
 void *seccomp_filter_of(struct task_struct *tsk)

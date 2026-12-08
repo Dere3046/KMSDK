@@ -109,6 +109,7 @@ static void **slh_slot_context;
 static void **slh_slot_access;
 static void **slh_slot_status;
 static struct page *slh_status_page;
+static DEFINE_MUTEX(slh_status_lock);
 
 static ssize_t (*slh_orig_write_context)(struct file *file, char *buf,
 					 size_t size);
@@ -117,7 +118,11 @@ static ssize_t (*slh_orig_write_access)(struct file *file, char *buf,
 static int (*slh_orig_status_open)(struct inode *inode, struct file *filp);
 
 static struct hk_lsm_hook slh_hook;
+static bool slh_lsm_hooked;
+static bool slh_lsm_ready;
 static struct hk_lsm_layout slh_lsm_layout;
+
+static void slh_unhook_all(void);
 
 static bool slh_hidden(void)
 {
@@ -239,7 +244,7 @@ static ssize_t __nocfi slh_write_context(struct file *file, char *buf,
 
 	if (ret)
 		return ret;
-	if (len > PAGE_SIZE) {
+	if (len > SIMPLE_TRANSACTION_LIMIT) {
 		kfree(canon);
 		return -ERANGE;
 	}
@@ -265,6 +270,9 @@ static ssize_t __nocfi slh_write_access(struct file *file, char *buf,
 			return slh_orig_write_access(file, buf, size);
 		return -EINVAL;
 	}
+
+	if (size >= SIMPLE_TRANSACTION_LIMIT)
+		return -ERANGE;
 
 	scon = kzalloc(size + 1, GFP_KERNEL);
 	tcon = kzalloc(size + 1, GFP_KERNEL);
@@ -336,9 +344,9 @@ static ssize_t __nocfi slh_write_access(struct file *file, char *buf,
 	 * the reply carries the policy generation in its fifth field, and a detector
 	 * reads it to tell whether another policy was ever loaded. stock reads one
 	 */
-	ret = scnprintf(buf, PAGE_SIZE, "%x %x %x %x %u %x", avd.allowed,
-			0xffffffff, avd.auditallow, avd.auditdeny, 1u,
-			avd.flags);
+	ret = scnprintf(buf, SIMPLE_TRANSACTION_LIMIT, "%x %x %x %x %u %x",
+			avd.allowed, 0xffffffff, avd.auditallow, avd.auditdeny,
+			1u, avd.flags);
 out:
 	kfree(tcon);
 	kfree(scon);
@@ -363,9 +371,14 @@ struct slh_class_map {
 static u16 slh_class_security;
 static unsigned long (*slh_fn_current_sid)(void);
 
+static unsigned long __nocfi slh_resolve(const char *name)
+{
+	return slh_cfg.resolve(name);
+}
+
 static void slh_lookup_perms(void)
 {
-	unsigned long addr = slh_cfg.resolve("secclass_map");
+	unsigned long addr = slh_resolve("secclass_map");
 	u16 cls;
 
 	if (!addr)
@@ -417,16 +430,19 @@ static __nocfi noinline u32 call_current_sid(void)
 static bool slh_perm_ok(u32 tsid, u32 bit)
 {
 	void *pol;
+	bool ok = false;
 	u32 ssid;
 
 	if (!slh_class_security || !bit || !slh_fn_current_sid)
 		return false;
 	ssid = call_current_sid();
+	rcu_read_lock();
 	pol = sepolicy_live_policy();
-	if (!pol)
-		return false;
-	return sepolicy_policy_has_perm(pol, ssid, tsid, slh_class_security,
-					bit);
+	if (pol)
+		ok = sepolicy_policy_has_perm(pol, ssid, tsid,
+					      slh_class_security, bit);
+	rcu_read_unlock();
+	return ok;
 }
 
 static void slh_fill_status_stock(void *page)
@@ -441,16 +457,21 @@ static void slh_fill_status_stock(void *page)
 
 static int __nocfi slh_open_status(struct inode *inode, struct file *filp)
 {
+	int ret = 0;
+
 	if (!slh_hidden()) {
 		if (slh_orig_status_open)
 			return slh_orig_status_open(inode, filp);
 		return -EINVAL;
 	}
 
+	mutex_lock(&slh_status_lock);
 	if (!slh_status_page) {
 		slh_status_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
-		if (!slh_status_page)
-			return -ENOMEM;
+		if (!slh_status_page) {
+			ret = -ENOMEM;
+			goto out;
+		}
 		if (slh_cfg.fill_status)
 			slh_cfg.fill_status(page_address(slh_status_page),
 					    slh_cfg.priv);
@@ -459,7 +480,9 @@ static int __nocfi slh_open_status(struct inode *inode, struct file *filp)
 	}
 
 	filp->private_data = slh_status_page;
-	return 0;
+out:
+	mutex_unlock(&slh_status_lock);
+	return ret;
 }
 
 static int __nocfi slh_call_original(const char *name, void *value, size_t size)
@@ -509,7 +532,7 @@ static int __nocfi slh_setprocattr(const char *name, void *value, size_t size)
 	if (ret)
 		return ret;
 
-	if (size && str[0] && str[0] != '\n' && slh_alt &&
+	if (str && size && str[0] && str[0] != '\n' && slh_alt &&
 	    sepolicy_query_ready()) {
 		if (str[size - 1] == '\n') {
 			str[size - 1] = 0;
@@ -589,11 +612,6 @@ static u32 slh_type_size(u32 id)
 	return ti_type_size(slh_btf, id);
 }
 
-static unsigned long __nocfi slh_resolve(const char *name)
-{
-	return slh_cfg.resolve(name);
-}
-
 static void slh_alt_setup(unsigned long (*resolve)(const char *name))
 {
 	/* init is idempotent, the consumer may own sepolicy already */
@@ -628,13 +646,15 @@ int __nocfi selinuxhide_init(const struct slh_cfg *cfg)
 	}
 	slh_fn_sidtab_hash_stats = (void *)cfg->resolve("sidtab_hash_stats");
 	slh_btf = ti_base();
-	if (!slh_btf)
-		return -ENODATA;
+	if (!slh_btf) {
+		ret = -ENODATA;
+		goto err;
+	}
 
 	ret = slh_layout_load();
 	if (ret) {
 		pr_info("[selinuxhide] layout unavailable: %d\n", ret);
-		return ret;
+		goto err;
 	}
 
 	slh_state_addr = cfg->resolve("selinux_state");
@@ -651,8 +671,10 @@ int __nocfi selinuxhide_init(const struct slh_cfg *cfg)
 	slh_fn_sid_to_context = (void *)cfg->resolve("security_sid_to_context");
 	slh_fn_compute_av = (void *)cfg->resolve("security_compute_av_user");
 
-	if (!slh_state_addr || !slh_status_ops_addr || !slh_addr_open_status)
-		return -ENODATA;
+	if (!slh_state_addr || !slh_status_ops_addr || !slh_addr_open_status) {
+		ret = -ENODATA;
+		goto err;
+	}
 
 	slh_alt_setup(cfg->resolve);
 	if (!slh_alt)
@@ -671,22 +693,27 @@ int __nocfi selinuxhide_init(const struct slh_cfg *cfg)
 	slh_lsm_layout.type_size = slh_type_size;
 	ret = hk_lsm_init(&slh_lsm_layout);
 	if (ret)
-		return ret;
+		goto err;
+	slh_lsm_ready = true;
 	slh_hook = (struct hk_lsm_hook)HK_LSM_HOOK_INIT(
 		setprocattr, "selinux_setprocattr", slh_setprocattr, 0);
 
 	slh_ready = true;
 	return 0;
+
+err:
+	selinuxhide_exit();
+	return ret;
 }
 
 void selinuxhide_exit(void)
 {
 	selinuxhide_stop();
-	hk_lsm_exit();
-	if (slh_status_page) {
-		__free_page(slh_status_page);
-		slh_status_page = NULL;
+	if (slh_lsm_ready) {
+		hk_lsm_exit();
+		slh_lsm_ready = false;
 	}
+	/* open status files and mmaps retain this page for their lifetime */
 	if (slh_alt_owned)
 		sepolicy_free_backup_policy(slh_alt);
 	slh_alt = NULL;
@@ -701,13 +728,15 @@ void selinuxhide_exit(void)
 
 int selinuxhide_start(void)
 {
+	void **slot;
 	int ret;
+
 	if (!slh_ready)
 		return -ENODATA;
 	if (slh_on)
 		return 0;
 	slh_lookup_perms();
-	slh_fn_current_sid = (void *)slh_cfg.resolve("current_sid");
+	slh_fn_current_sid = (void *)slh_resolve("current_sid");
 
 	/*
 	 * every slot is checked: a platform that swallows the write leaves the pointer
@@ -715,38 +744,37 @@ int selinuxhide_start(void)
 	 */
 	ret = 0;
 	if (slh_answer_ready()) {
-		slh_slot_context = slh_find_slot(slh_write_op_addr,
-						 slh_addr_write_context);
-		if (slh_slot_context) {
-			ret = hk_ptr_hook(slh_slot_context,
-					  (void *)slh_write_context,
+		slot = slh_find_slot(slh_write_op_addr, slh_addr_write_context);
+		if (slot) {
+			ret = hk_ptr_hook(slot, (void *)slh_write_context,
 					  (void **)&slh_orig_write_context);
 			if (ret)
 				goto out;
+			slh_slot_context = slot;
 		}
-		slh_slot_access = slh_find_slot(slh_write_op_addr,
-						slh_addr_write_access);
-		if (slh_slot_access) {
-			ret = hk_ptr_hook(slh_slot_access,
-					  (void *)slh_write_access,
+		slot = slh_find_slot(slh_write_op_addr, slh_addr_write_access);
+		if (slot) {
+			ret = hk_ptr_hook(slot, (void *)slh_write_access,
 					  (void **)&slh_orig_write_access);
 			if (ret)
 				goto out;
+			slh_slot_access = slot;
 		}
 	}
 
-	slh_slot_status = slh_find_slot(slh_status_ops_addr,
-					slh_addr_open_status);
-	if (slh_slot_status) {
-		ret = hk_ptr_hook(slh_slot_status, (void *)slh_open_status,
+	slot = slh_find_slot(slh_status_ops_addr, slh_addr_open_status);
+	if (slot) {
+		ret = hk_ptr_hook(slot, (void *)slh_open_status,
 				  (void **)&slh_orig_status_open);
 		if (ret)
 			goto out;
+		slh_slot_status = slot;
 	}
 
 	ret = hk_lsm_hook(&slh_hook);
 	if (ret)
 		goto out;
+	slh_lsm_hooked = true;
 
 	/*
 	 * the counter hook is a second surface and not the reason the feature exists:
@@ -767,15 +795,12 @@ int selinuxhide_start(void)
 	slh_on = true;
 out:
 	if (ret)
-		selinuxhide_stop();
+		slh_unhook_all();
 	return ret;
 }
 
-void selinuxhide_stop(void)
+static void slh_unhook_all(void)
 {
-	if (!slh_on)
-		return;
-
 	if (slh_stats_hooked) {
 		hk_inline_unhook(&slh_stats_hook);
 		slh_stats_hooked = false;
@@ -786,10 +811,18 @@ void selinuxhide_stop(void)
 		hk_ptr_unhook(slh_slot_access);
 	if (slh_slot_context)
 		hk_ptr_unhook(slh_slot_context);
-	hk_lsm_unhook(&slh_hook);
+	if (slh_lsm_hooked) {
+		hk_lsm_unhook(&slh_hook);
+		slh_lsm_hooked = false;
+	}
 
 	slh_slot_status = NULL;
 	slh_slot_access = NULL;
 	slh_slot_context = NULL;
+}
+
+void selinuxhide_stop(void)
+{
+	slh_unhook_all();
 	slh_on = false;
 }

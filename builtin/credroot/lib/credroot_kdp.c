@@ -43,7 +43,7 @@ typedef unsigned int (*kdp_usecount_sub_and_test_t)(int nr, struct cred *);
 #else
 typedef unsigned int (*kdp_usecount_dec_and_test_t)(struct cred *);
 #endif
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)
 typedef long (*inc_rlimit_ucounts_t)(struct ucounts *ucounts, unsigned int type, long value);
 typedef bool (*dec_rlimit_ucounts_t)(struct ucounts *ucounts, unsigned int type, long value);
 #endif
@@ -66,7 +66,7 @@ static int cr_resolve_tail(void)
 	cr_commit_creds = (commit_creds_fn)hk_resolve("commit_creds");
 	cr_abort_creds = (abort_creds_fn)hk_resolve("abort_creds");
 	cr_put_cred = (put_cred_fn)hk_resolve("__put_cred");
-	return cr_commit_creds && cr_abort_creds ? 0 : -ENODATA;
+	return cr_commit_creds && cr_abort_creds && cr_put_cred ? 0 : -ENODATA;
 }
 
 
@@ -77,7 +77,7 @@ static kdp_usecount_sub_and_test_t kdp_usecount_sub_and_test_fn;
 #else
 static kdp_usecount_dec_and_test_t kdp_usecount_dec_and_test_fn;
 #endif
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)
 static inc_rlimit_ucounts_t inc_rlimit_ucounts_fn;
 static dec_rlimit_ucounts_t dec_rlimit_ucounts_fn;
 #endif
@@ -119,7 +119,7 @@ static void __nocfi kdp_commit_worker(struct work_struct *work)
 
     user_changed = ro_cred->user != old_cred->user;
     if (user_changed) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)
         inc_rlimit_ucounts_fn(ro_cred->ucounts, UCOUNT_RLIMIT_NPROC, 1);
 #else
         atomic_inc(&ro_cred->user->processes);
@@ -131,7 +131,7 @@ static void __nocfi kdp_commit_worker(struct work_struct *work)
     kdp_assign_pgd_fn(cw->target);
 
     if (user_changed) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)
         dec_rlimit_ucounts_fn(old_cred->ucounts, UCOUNT_RLIMIT_NPROC, 1);
 #else
         atomic_dec(&old_cred->user->processes);
@@ -154,22 +154,24 @@ out:
 
 void __nocfi credroot_put_cred(const struct cred *cred)
 {
+    if (!cred)
+        return;
+
     if (static_branch_unlikely(&credroot_kdp_key)) {
         struct cred *m = (struct cred *)cred;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
-        if (m && kdp_usecount_sub_and_test_fn(1, m))
+        if (kdp_usecount_sub_and_test_fn(1, m))
 #else
-        if (m && kdp_usecount_dec_and_test_fn(m))
+        if (kdp_usecount_dec_and_test_fn(m))
 #endif
             if (cr_put_cred)
                 cr_put_cred(m);
     } else {
-        if (cr_put_cred)
-            cr_put_cred(cred);
+        put_cred(cred);
     }
 }
 
-int credroot_commit_creds(struct cred *cred)
+int __nocfi credroot_commit_creds(struct cred *cred)
 {
     struct kdp_commit_work cw;
     bool queued;
@@ -199,41 +201,44 @@ int credroot_commit_creds(struct cred *cred)
     return cw.result;
 }
 
-static void credroot_kdp_resolve(void);
+static int credroot_kdp_resolve(void);
 
 int credroot_kdp_init(void)
 {
-	credroot_kdp_resolve();
-	if (!prepare_ro_creds_fn || !kdp_assign_pgd_fn)
-		return -ENODATA;
-	return cr_resolve_tail();
+	int ret;
+
+	ret = cr_resolve_tail();
+	if (ret)
+		return ret;
+	return credroot_kdp_resolve();
 }
 
-static void credroot_kdp_resolve(void)
+static int credroot_kdp_resolve(void)
 {
     prepare_ro_creds_fn = (prepare_ro_creds_t)hk_resolve("prepare_ro_creds");
     kdp_assign_pgd_fn = (kdp_assign_pgd_t)hk_resolve("kdp_assign_pgd");
     if (!prepare_ro_creds_fn || !kdp_assign_pgd_fn)
-        return;
+        return -ENODATA;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
     kdp_usecount_sub_and_test_fn =
         (kdp_usecount_sub_and_test_t)hk_resolve("kdp_usecount_sub_and_test");
     if (!kdp_usecount_sub_and_test_fn)
-        return;
+        return -ENODATA;
 #else
     kdp_usecount_dec_and_test_fn =
         (kdp_usecount_dec_and_test_t)hk_resolve("kdp_usecount_dec_and_test");
     if (!kdp_usecount_dec_and_test_fn)
-        return;
+        return -ENODATA;
 #endif
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)
     inc_rlimit_ucounts_fn = (inc_rlimit_ucounts_t)hk_resolve("inc_rlimit_ucounts");
     dec_rlimit_ucounts_fn = (dec_rlimit_ucounts_t)hk_resolve("dec_rlimit_ucounts");
     if (!inc_rlimit_ucounts_fn || !dec_rlimit_ucounts_fn)
-        return;
+        return -ENODATA;
 #endif
     static_branch_enable(&credroot_kdp_key);
     pr_info("KSU: Samsung KDP detected\n");
+    return 0;
 }
 
 void credroot_kdp_exit(void)
