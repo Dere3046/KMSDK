@@ -42,6 +42,7 @@
 #define SP_NETLINK_GETNEIGH (1u << 30)
 #define SP_CONFIG_OFF 20
 #define SP_POLICYDB_VERSION_XPERMS_IOCTL 30
+#define SP_POLICYDB_MAX_LEN (64U * 1024 * 1024)
 #define SP_HASHTAB_MAX_NODES 0xffffffffU
 #define SP_SECSID_NULL 0
 
@@ -180,6 +181,8 @@ struct sp_layout {
 	long size_policydb;
 	long size_policy;
 	long size_ebitmap;
+	long size_type_datum;
+	long size_ft_datum;
 	long size_context;
 	long size_mls_level;
 	long size_sidtab;
@@ -251,12 +254,28 @@ static struct sp_query_fns sp_q;
 static u32 sp_caps;
 static unsigned long (*sp_resolve)(const char *name);
 static unsigned long sp_state_addr;
+static DEFINE_MUTEX(sp_tx_lock);
 static void *sp_work;
+static void *sp_work_base;
+static u32 sp_work_seq;
 static bool sp_ready;
+
+static inline void *sp_work_db_locked(void)
+{
+	return sp_work ? (char *)sp_work + sp_l.sp_policydb : NULL;
+}
 
 static void *sp_read_ptr(void *base, long off)
 {
 	void *v;
+
+	memcpy(&v, (char *)base + off, sizeof(v));
+	return v;
+}
+
+static u8 sp_read_u8(void *base, long off)
+{
+	u8 v;
 
 	memcpy(&v, (char *)base + off, sizeof(v));
 	return v;
@@ -403,6 +422,8 @@ static const struct sp_name_off sp_sizes[] = {
 	{ "policydb", NULL, &sp_l.size_policydb, false },
 	{ "selinux_policy", NULL, &sp_l.size_policy, false },
 	{ "ebitmap", NULL, &sp_l.size_ebitmap, false },
+	{ "type_datum", NULL, &sp_l.size_type_datum, true },
+	{ "filename_trans_datum", NULL, &sp_l.size_ft_datum, true },
 	{ "context", NULL, &sp_l.size_context, true },
 	{ "mls_level", NULL, &sp_l.size_mls_level, true },
 	{ "sidtab", NULL, &sp_l.size_sidtab, true },
@@ -429,6 +450,10 @@ static int sp_layout_load(void)
 		if (ret && !e->optional)
 			return ret;
 	}
+	if (sp_l.size_type_datum <= 0)
+		sp_l.size_type_datum = 64;
+	if (sp_l.size_ft_datum <= 0 && sp_l.ft_next >= 0)
+		sp_l.size_ft_datum = sp_l.ft_next + sizeof(void *);
 	return 0;
 }
 
@@ -501,8 +526,8 @@ static void sp_caps_update(void)
 
 	ctx_free = sp_q.context_destroy != NULL ||
 		   (sp_l.se_str >= 0 && sp_l.se_range >= 0 &&
-		    sp_l.size_mls_level > 0 && sp_l.ll_cat >= 0 &&
-		    sp_q.ebitmap_destroy != NULL);
+		    sp_l.rl_level >= 0 && sp_l.size_mls_level > 0 &&
+		    sp_l.ll_cat >= 0 && sp_q.ebitmap_destroy != NULL);
 	parse = sp_q.context_parse != NULL ||
 		(sp_q.mls_to_sid != NULL && sp_q.context_valid != NULL &&
 		 sp_l.se_user >= 0 && sp_l.se_role >= 0 && sp_l.rd_value >= 0 &&
@@ -682,15 +707,13 @@ static __nocfi struct sp_avtab_node *sp_get_node(void *db, struct sp_avtab_key *
 
 	{
 		struct sp_avtab_datum datum = {};
+		unsigned long grow = sizeof(struct sp_avtab_key) +
+				     sizeof(struct sp_avtab_datum);
 
 		if (key->specified & SP_AVTAB_XPERMS) {
-			struct sp_xperms *xp;
-
-			xp = kzalloc(sizeof(*xp), GFP_KERNEL);
-			if (!xp)
-				return NULL;
-			memcpy(xp, xperms, sizeof(*xp));
-			datum.u.xperms = xp;
+			/* avtab_insert_nonunique copies xperms into avtab_xperms_cachep */
+			datum.u.xperms = xperms;
+			grow += sizeof(struct sp_xperms);
 		} else {
 			datum.u.data = key->specified == SP_AVTAB_AUDITDENY ?
 					       ~0U :
@@ -698,16 +721,11 @@ static __nocfi struct sp_avtab_node *sp_get_node(void *db, struct sp_avtab_key *
 		}
 
 		node = sp_f.insert_nonunique(avtab, key, &datum);
-		if (!node) {
-			if (key->specified & SP_AVTAB_XPERMS)
-				kfree(datum.u.xperms);
+		if (!node)
 			return NULL;
-		}
 
 		sp_write_ulong(db, sp_l.pd_len,
-			       sp_read_ulong(db, sp_l.pd_len) +
-				       sizeof(struct sp_avtab_key) +
-				       sizeof(struct sp_avtab_datum));
+			       sp_read_ulong(db, sp_l.pd_len) + grow);
 	}
 
 	return node;
@@ -715,58 +733,56 @@ static __nocfi struct sp_avtab_node *sp_get_node(void *db, struct sp_avtab_key *
 
 #define sp_strip_av(effect, invert) ((effect == SP_AVTAB_AUDITDENY) == !(invert))
 
-static __nocfi void sp_add_rule_raw(void *db, void *src, void *tgt, void *cls,
-			    void *perm, int effect, bool invert);
+static __nocfi int sp_add_rule_raw(void *db, void *src, void *tgt, void *cls,
+				  void *perm, int effect, bool invert);
 
-static __nocfi void sp_rule_iter(void *db, int idx, void *src, void *tgt, void *cls,
-			 void *perm, int effect, bool invert)
+static __nocfi int sp_rule_iter(void *db, int idx, void *src, void *tgt,
+			       void *cls, void *perm, int effect, bool invert)
 {
 	struct sp_hashtab *tab = sp_table_of(db, idx);
 	u32 i;
+	int ret;
 
 	for (i = 0; i < tab->size; i++) {
 		struct sp_hashtab_node *n;
 
 		for (n = tab->htable[i]; n; n = n->next) {
 			if (idx == SP_SYM_TYPES &&
-			    !sp_strip_av(effect, invert)) {
-				u32 attr;
+			    !sp_strip_av(effect, invert) &&
+			    !sp_read_u8(n->datum, sp_l.td_attribute))
+				continue;
 
-				memcpy(&attr,
-				       (char *)n->datum + sp_l.td_attribute,
-				       sizeof(attr));
-				if (!attr)
-					continue;
-			}
-			sp_add_rule_raw(db, src ? src : n->datum,
-					tgt ? tgt : n->datum,
-					cls ? cls : n->datum, perm, effect,
-					invert);
+			if (!src)
+				ret = sp_add_rule_raw(db, n->datum, tgt, cls,
+						      perm, effect, invert);
+			else if (!tgt)
+				ret = sp_add_rule_raw(db, src, n->datum, cls,
+						      perm, effect, invert);
+			else
+				ret = sp_add_rule_raw(db, src, tgt, n->datum,
+						      perm, effect, invert);
+			if (ret)
+				return ret;
 		}
 	}
+	return 0;
 }
 
-static __nocfi void sp_add_rule_raw(void *db, void *src, void *tgt, void *cls,
-				    void *perm, int effect, bool invert)
+static __nocfi int sp_add_rule_raw(void *db, void *src, void *tgt, void *cls,
+				  void *perm, int effect, bool invert)
 {
 	struct sp_avtab_key key;
 	struct sp_avtab_node *node;
 
-	if (!src) {
-		sp_rule_iter(db, SP_SYM_TYPES, NULL, tgt, cls, perm, effect,
-			     invert);
-		return;
-	}
-	if (!tgt) {
-		sp_rule_iter(db, SP_SYM_TYPES, src, NULL, cls, perm, effect,
-			     invert);
-		return;
-	}
-	if (!cls) {
-		sp_rule_iter(db, SP_SYM_CLASSES, src, tgt, NULL, perm, effect,
-			     invert);
-		return;
-	}
+	if (!src)
+		return sp_rule_iter(db, SP_SYM_TYPES, NULL, tgt, cls, perm,
+				    effect, invert);
+	if (!tgt)
+		return sp_rule_iter(db, SP_SYM_TYPES, src, NULL, cls, perm,
+				    effect, invert);
+	if (!cls)
+		return sp_rule_iter(db, SP_SYM_CLASSES, src, tgt, NULL, perm,
+				    effect, invert);
 
 	key.source_type = sp_read_u32(src, sp_l.td_value);
 	key.target_type = sp_read_u32(tgt, sp_l.td_value);
@@ -776,11 +792,11 @@ static __nocfi void sp_add_rule_raw(void *db, void *src, void *tgt, void *cls,
 	if (invert && effect != SP_AVTAB_AUDITDENY) {
 		node = sp_f.search_node(sp_avtab_of(db), &key);
 		if (!node)
-			return;
+			return 0;
 	} else {
 		node = sp_get_node(db, &key, NULL);
 		if (!node)
-			return;
+			return -ENOMEM;
 	}
 
 	if (invert) {
@@ -800,6 +816,7 @@ static __nocfi void sp_add_rule_raw(void *db, void *src, void *tgt, void *cls,
 
 	if (sp_is_redundant(node))
 		sp_remove_node(db, node);
+	return 0;
 }
 
 static void sp_xperm_set(int bit, u32 *p, bool invert)
@@ -810,8 +827,8 @@ static void sp_xperm_set(int bit, u32 *p, bool invert)
 		p[bit >> 5] |= 1U << (bit & 0x1f);
 }
 
-static __nocfi void sp_add_xperm_raw(void *db, void *src, void *tgt, void *cls,
-				     u16 low, u16 high, int effect, bool invert)
+static __nocfi int sp_add_xperm_raw(void *db, void *src, void *tgt, void *cls,
+				   u16 low, u16 high, int effect, bool invert)
 {
 	struct sp_hashtab *tab;
 	struct sp_hashtab_node *n;
@@ -820,34 +837,33 @@ static __nocfi void sp_add_xperm_raw(void *db, void *src, void *tgt, void *cls,
 	struct sp_avtab_node *node;
 	u32 i;
 	int b;
+	int ret;
 
 	if (!src || !tgt || !cls) {
-		tab = sp_table_of(db, !cls ? SP_SYM_CLASSES :
-						    SP_SYM_TYPES);
+		tab = sp_table_of(db, !cls ? SP_SYM_CLASSES : SP_SYM_TYPES);
 		for (i = 0; i < tab->size; i++) {
 			for (n = tab->htable[i]; n; n = n->next) {
-				if (!cls) {
-					sp_add_xperm_raw(db, src, tgt, n->datum,
-							 low, high, effect,
-							 invert);
+				if (cls && !invert &&
+				    !sp_read_u8(n->datum, sp_l.td_attribute))
 					continue;
-				}
-				{
-					u32 attr;
 
-					memcpy(&attr,
-					       (char *)n->datum +
-						       sp_l.td_attribute,
-					       sizeof(attr));
-					if (!attr && !invert)
-						continue;
-				}
-				sp_add_xperm_raw(db, src ? src : n->datum,
-						 tgt ? tgt : n->datum, cls,
-						 low, high, effect, invert);
+				if (!cls)
+					ret = sp_add_xperm_raw(
+						db, src, tgt, n->datum,
+						low, high, effect, invert);
+				else if (!src)
+					ret = sp_add_xperm_raw(
+						db, n->datum, tgt, cls,
+						low, high, effect, invert);
+				else
+					ret = sp_add_xperm_raw(
+						db, src, n->datum, cls,
+						low, high, effect, invert);
+				if (ret)
+					return ret;
 			}
 		}
-		return;
+		return 0;
 	}
 
 	memset(&xperms, 0, sizeof(xperms));
@@ -861,10 +877,10 @@ static __nocfi void sp_add_xperm_raw(void *db, void *src, void *tgt, void *cls,
 
 	if (xperms.specified == SP_XPERMS_IOCTLDRIVER) {
 		for (b = low >> 8; b <= (high >> 8); b++)
-			sp_xperm_set(b, xperms.perms.p, invert);
+			sp_xperm_set(b, xperms.perms.p, false);
 	} else {
 		for (b = low & 0xff; b <= (high & 0xff); b++)
-			sp_xperm_set(b, xperms.perms.p, invert);
+			sp_xperm_set(b, xperms.perms.p, false);
 	}
 
 	key.source_type = sp_read_u32(src, sp_l.td_value);
@@ -872,11 +888,8 @@ static __nocfi void sp_add_xperm_raw(void *db, void *src, void *tgt, void *cls,
 	key.target_class = sp_read_u32(cls, sp_l.cd_value);
 	key.specified = effect;
 
-	if (!invert) {
-		/* existing nodes merge, fresh nodes are heap allocated inside get_node */
-		sp_get_node(db, &key, &xperms);
-		return;
-	}
+	if (!invert)
+		return sp_get_node(db, &key, &xperms) ? 0 : -ENOMEM;
 
 	/* a delete never creates, it only rewrites nodes of this spec */
 	node = sp_f.search_node(sp_avtab_of(db), &key);
@@ -889,7 +902,7 @@ static __nocfi void sp_add_xperm_raw(void *db, void *src, void *tgt, void *cls,
 		node = sp_f.search_node_next(node, key.specified);
 	}
 	if (!node)
-		return;
+		return 0;
 
 	{
 		struct sp_xperms *live = node->datum.u.xperms;
@@ -899,10 +912,11 @@ static __nocfi void sp_add_xperm_raw(void *db, void *src, void *tgt, void *cls,
 
 		for (i = 0; i < ARRAY_SIZE(live->perms.p); i++) {
 			if (live->perms.p[i])
-				return;
+				return 0;
 		}
 	}
 	sp_remove_node(db, node);
+	return 0;
 }
 
 static __nocfi int sp_add_rule(void *db, const char *s, const char *t, const char *c,
@@ -936,8 +950,7 @@ static __nocfi int sp_add_rule(void *db, const char *s, const char *t, const cha
 			return -ENOENT;
 	}
 
-	sp_add_rule_raw(db, src, tgt, cls, perm, effect, invert);
-	return 0;
+	return sp_add_rule_raw(db, src, tgt, cls, perm, effect, invert);
 }
 
 static __nocfi int sp_xperm_rule(void *db, const char *s, const char *t,
@@ -947,8 +960,9 @@ static __nocfi int sp_xperm_rule(void *db, const char *s, const char *t,
 	void *src = NULL;
 	void *tgt = NULL;
 	void *cls = NULL;
-	u16 low = 0;
-	u16 high = 0xffff;
+	unsigned int low = 0;
+	unsigned int high = 0xffff;
+	char tail;
 
 	if (s) {
 		src = sp_sym_lookup(db, SP_SYM_TYPES, s);
@@ -969,30 +983,19 @@ static __nocfi int sp_xperm_rule(void *db, const char *s, const char *t,
 		return -EINVAL;
 
 	if (range) {
-		if (strchr(range, '-'))
-			sscanf(range, "%hx-%hx", &low, &high);
-		else
-			sscanf(range, "%hx", &low), high = low;
+		if (strchr(range, '-')) {
+			if (sscanf(range, "%8x-%8x%c", &low, &high, &tail) != 2)
+				return -EINVAL;
+		} else {
+			if (sscanf(range, "%8x%c", &low, &tail) != 1)
+				return -EINVAL;
+			high = low;
+		}
+		if (low > 0xffff || high > 0xffff || low > high)
+			return -EINVAL;
 	}
 
-	sp_add_xperm_raw(db, src, tgt, cls, low, high, effect, invert);
-	return 0;
-}
-
-static void *sp_kvrealloc(void *p, size_t old_size, size_t new_size)
-{
-	void *np;
-
-	if (new_size <= old_size)
-		return p;
-	np = kvmalloc(new_size, GFP_KERNEL);
-	if (!np)
-		return NULL;
-	if (p) {
-		memcpy(np, p, old_size);
-		kvfree(p);
-	}
-	return np;
+	return sp_add_xperm_raw(db, src, tgt, cls, low, high, effect, invert);
 }
 
 static __nocfi int sp_add_type(void *db, const char *name, bool attr)
@@ -1002,17 +1005,27 @@ static __nocfi int sp_add_type(void *db, const char *name, bool attr)
 	void *arr;
 	void *vals;
 	void *names;
+	void *old_arr;
+	void *old_vals;
+	void *old_names;
+	void *new_attr;
+	void *roles;
 	char *key;
+	u32 nprim;
 	u32 value;
 	u32 nroles;
-	int i;
+	u32 i;
+	int ret;
 
 	if (sp_f.symtab_search(types, name))
 		return 0;
 
-	value = sp_read_u32(types, sp_l.sy_nprim) + 1;
+	nprim = sp_read_u32(types, sp_l.sy_nprim);
+	if (nprim >= U16_MAX)
+		return -ENOSPC;
+	value = nprim + 1;
 
-	type = kzalloc(64, GFP_KERNEL);
+	type = kzalloc(sp_l.size_type_datum, GFP_KERNEL);
 	if (!type)
 		return -ENOMEM;
 	sp_write_u32(type, sp_l.td_value, value);
@@ -1023,59 +1036,83 @@ static __nocfi int sp_add_type(void *db, const char *name, bool attr)
 
 	key = kstrdup(name, GFP_KERNEL);
 	if (!key) {
-		kfree(type);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto out_type;
 	}
-	if (sp_f.symtab_insert(types, key, type)) {
-		kfree(key);
-		kfree(type);
-		return -EEXIST;
+
+	arr = kvmalloc_array(value, sp_l.size_ebitmap, GFP_KERNEL);
+	vals = kvmalloc_array(value, sizeof(void *), GFP_KERNEL);
+	names = kvmalloc_array(value, sizeof(void *), GFP_KERNEL);
+	if (!arr || !vals || !names) {
+		ret = -ENOMEM;
+		goto out_arrays;
 	}
-	sp_write_u32(types, sp_l.sy_nprim, value);
 
-	arr = sp_read_ptr(db, sp_l.pd_type_attr_map_array);
-	arr = sp_kvrealloc(arr, (value - 1) * sp_l.size_ebitmap,
-			   (size_t)value * sp_l.size_ebitmap);
-	if (!arr)
-		return -ENOMEM;
-	sp_write_ptr(db, sp_l.pd_type_attr_map_array, arr);
-	memset((char *)arr + (value - 1) * sp_l.size_ebitmap, 0,
-	       sp_l.size_ebitmap);
-	sp_f.ebitmap_set_bit((char *)arr + (value - 1) * sp_l.size_ebitmap,
-			     value - 1, 1);
+	old_arr = sp_read_ptr(db, sp_l.pd_type_attr_map_array);
+	old_vals = sp_read_ptr(db, sp_l.pd_type_val_to_struct);
+	old_names = sp_read_ptr(db, sp_l.pd_sym_val_to_name +
+				    SP_SYM_TYPES * sizeof(void *));
+	if (nprim) {
+		memcpy(arr, old_arr, (size_t)nprim * sp_l.size_ebitmap);
+		memcpy(vals, old_vals, (size_t)nprim * sizeof(void *));
+		memcpy(names, old_names, (size_t)nprim * sizeof(void *));
+	}
+	new_attr = (char *)arr + (size_t)nprim * sp_l.size_ebitmap;
+	memset(new_attr, 0, sp_l.size_ebitmap);
+	ret = sp_f.ebitmap_set_bit(new_attr, nprim, 1);
+	if (ret)
+		goto out_bitmap;
+	sp_write_ptr(vals, (long)nprim * sizeof(void *), type);
+	sp_write_ptr(names, (long)nprim * sizeof(void *), key);
 
-	vals = sp_read_ptr(db, sp_l.pd_type_val_to_struct);
-	vals = sp_kvrealloc(vals, (value - 1) * sizeof(void *),
-			    (size_t)value * sizeof(void *));
-	if (!vals)
-		return -ENOMEM;
-	sp_write_ptr(db, sp_l.pd_type_val_to_struct, vals);
-	sp_write_ptr(vals, (long)(value - 1) * sizeof(void *), type);
-
-	names = sp_read_ptr(db, sp_l.pd_sym_val_to_name +
-					 SP_SYM_TYPES * sizeof(void *));
-	names = sp_kvrealloc(names, (value - 1) * sizeof(void *),
-			     (size_t)value * sizeof(void *));
-	if (!names)
-		return -ENOMEM;
-	sp_write_ptr(db, sp_l.pd_sym_val_to_name +
-				 SP_SYM_TYPES * sizeof(void *),
-		     names);
-	sp_write_ptr(names, (long)(value - 1) * sizeof(void *), key);
-
-	nroles = sp_read_u32(sp_symtab_of(db, SP_SYM_ROLES), sp_l.sy_nprim);
+	nroles = sp_l.rd_types >= 0 ?
+		 sp_read_u32(sp_symtab_of(db, SP_SYM_ROLES), sp_l.sy_nprim) : 0;
+	roles = sp_read_ptr(db, sp_l.pd_role_val_to_struct);
+	if (!roles)
+		nroles = 0;
 	for (i = 0; i < nroles; i++) {
-		void *role;
-		void *roles;
+		void *role = sp_read_ptr(roles, (long)i * sizeof(void *));
 
-		roles = sp_read_ptr(db, sp_l.pd_role_val_to_struct);
-		role = sp_read_ptr(roles, (long)i * sizeof(void *));
-		if (role && sp_l.rd_types >= 0)
-			sp_f.ebitmap_set_bit((char *)role + sp_l.rd_types,
-					     value - 1, 1);
+		if (!role)
+			continue;
+		ret = sp_f.ebitmap_set_bit((char *)role + sp_l.rd_types,
+					   nprim, 1);
+		if (ret)
+			goto out_roles;
 	}
 
+	ret = sp_f.symtab_insert(types, key, type);
+	if (ret)
+		goto out_roles;
+
+	sp_write_ptr(db, sp_l.pd_type_attr_map_array, arr);
+	sp_write_ptr(db, sp_l.pd_type_val_to_struct, vals);
+	sp_write_ptr(db, sp_l.pd_sym_val_to_name +
+			 SP_SYM_TYPES * sizeof(void *), names);
+	sp_write_u32(types, sp_l.sy_nprim, value);
+	kvfree(old_arr);
+	kvfree(old_vals);
+	kvfree(old_names);
 	return 0;
+
+out_roles:
+	while (i) {
+		void *role = sp_read_ptr(roles, (long)--i * sizeof(void *));
+
+		if (role)
+			sp_f.ebitmap_set_bit((char *)role + sp_l.rd_types,
+					     nprim, 0);
+	}
+out_bitmap:
+	sp_f.ebitmap_set_bit(new_attr, nprim, 0);
+out_arrays:
+	kvfree(names);
+	kvfree(vals);
+	kvfree(arr);
+	kfree(key);
+out_type:
+	kfree(type);
+	return ret;
 }
 
 /* the hashtab node is removed by key so the name string is released once */
@@ -1150,6 +1187,7 @@ static __nocfi int sp_del_type(void *db, const char *name)
 					 SP_SYM_TYPES * sizeof(void *));
 	sp_write_ptr(names, (long)(value - 1) * sizeof(void *), NULL);
 
+	sp_f.ebitmap_set_bit((char *)db + sp_l.pd_permissive_map, value, 0);
 	sp_symtab_remove(db, SP_SYM_TYPES, name);
 	sp_write_u32(types, sp_l.sy_nprim, value - 1);
 	kfree(type);
@@ -1172,7 +1210,7 @@ static __nocfi int sp_del_typeattribute(void *db, const char *type, const char *
 	ad = sp_sym_lookup(db, SP_SYM_TYPES, attr);
 	if (!ad)
 		return -ENOENT;
-	if (sp_read_u32(ad, sp_l.td_attribute) != 1)
+	if (sp_read_u8(ad, sp_l.td_attribute) != 1)
 		return -EINVAL;
 
 	type_val = sp_read_u32(td, sp_l.td_value);
@@ -1272,7 +1310,7 @@ static __nocfi int sp_add_typeattribute(void *db, const char *type, const char *
 	ad = sp_sym_lookup(db, SP_SYM_TYPES, attr);
 	if (!ad)
 		return -ENOENT;
-	if (sp_read_u32(ad, sp_l.td_attribute) != 1)
+	if (sp_read_u8(ad, sp_l.td_attribute) != 1)
 		return -EINVAL;
 
 	sp_add_typeattribute_raw(db, td, ad);
@@ -1482,8 +1520,13 @@ static __nocfi int sp_filename_trans(void *db, const char *s, const char *t,
 	void *cls;
 	void *dfl;
 	void *trans;
+	void *match = NULL;
 	void *last = NULL;
+	void *old_trans = NULL;
+	bool had_ttype;
 	u32 src_val;
+	u32 tgt_val;
+	u32 dfl_val;
 	int variant;
 	int ret;
 
@@ -1504,7 +1547,9 @@ static __nocfi int sp_filename_trans(void *db, const char *s, const char *t,
 		return -ENODATA;
 
 	src_val = sp_read_u32(src, sp_l.td_value);
-	key.ttype = sp_read_u32(tgt, sp_l.td_value);
+	tgt_val = sp_read_u32(tgt, sp_l.td_value);
+	dfl_val = sp_read_u32(dfl, sp_l.td_value);
+	key.ttype = tgt_val;
 	key.tclass = sp_read_u32(cls, sp_l.cd_value);
 	key.name = name;
 
@@ -1512,63 +1557,93 @@ static __nocfi int sp_filename_trans(void *db, const char *s, const char *t,
 	while (trans) {
 		if (sp_f.ebitmap_get_bit((char *)trans + sp_l.ft_stypes,
 					 src_val - 1)) {
-			/* this source type is already carried, retarget it */
-			sp_write_u32(trans, sp_l.ft_otype,
-				     sp_read_u32(dfl, sp_l.td_value));
-			return 0;
+			if (sp_read_u32(trans, sp_l.ft_otype) == dfl_val)
+				return 0;
+			old_trans = trans;
 		}
-		if (sp_read_u32(trans, sp_l.ft_otype) ==
-		    sp_read_u32(dfl, sp_l.td_value))
-			break;
+		if (sp_read_u32(trans, sp_l.ft_otype) == dfl_val)
+			match = trans;
 		last = trans;
 		trans = sp_read_ptr(trans, sp_l.ft_next);
 	}
 
-	if (trans) {
-		ret = sp_f.ebitmap_set_bit((char *)trans + sp_l.ft_stypes,
+	had_ttype = sp_f.ebitmap_get_bit((char *)db + sp_l.pd_ft_ttypes,
+					 tgt_val);
+	if (!had_ttype) {
+		ret = sp_f.ebitmap_set_bit((char *)db + sp_l.pd_ft_ttypes,
+					   tgt_val, 1);
+		if (ret)
+			return ret;
+	}
+
+	if (match) {
+		ret = sp_f.ebitmap_set_bit((char *)match + sp_l.ft_stypes,
 					   src_val - 1, 1);
-		return ret ? ret : 0;
+		if (ret)
+			goto out_ttype;
+		if (old_trans)
+			sp_f.ebitmap_set_bit((char *)old_trans + sp_l.ft_stypes,
+					     src_val - 1, 0);
+		goto out_count;
 	}
 
-	trans = kzalloc((size_t)sp_l.ft_next + sizeof(void *), GFP_KERNEL);
-	if (!trans)
-		return -ENOMEM;
-	new_key = kzalloc(sizeof(*new_key), GFP_KERNEL);
-	if (!new_key) {
-		kfree(trans);
-		return -ENOMEM;
+	trans = kzalloc(sp_l.size_ft_datum, GFP_KERNEL);
+	if (!trans) {
+		ret = -ENOMEM;
+		goto out_ttype;
 	}
-	*new_key = key;
-	new_key->name = kstrdup(name, GFP_KERNEL);
-	if (!new_key->name) {
-		kfree(new_key);
-		kfree(trans);
-		return -ENOMEM;
-	}
-
-	sp_write_ptr(trans, sp_l.ft_next, last);
-	sp_write_u32(trans, sp_l.ft_otype, sp_read_u32(dfl, sp_l.td_value));
-
-	ret = sp_ft_insert(db, new_key, trans, variant);
-	if (ret) {
-		kfree(new_key->name);
-		kfree(new_key);
-		kfree(trans);
-		return ret;
-	}
-
+	sp_write_ptr(trans, sp_l.ft_next, NULL);
+	sp_write_u32(trans, sp_l.ft_otype, dfl_val);
 	ret = sp_f.ebitmap_set_bit((char *)trans + sp_l.ft_stypes,
 				   src_val - 1, 1);
 	if (ret)
-		return ret;
+		goto out_trans;
 
+	if (last) {
+		sp_write_ptr(last, sp_l.ft_next, trans);
+	} else {
+		new_key = kzalloc(sizeof(*new_key), GFP_KERNEL);
+		if (!new_key) {
+			ret = -ENOMEM;
+			goto out_stypes;
+		}
+		*new_key = key;
+		new_key->name = kstrdup(name, GFP_KERNEL);
+		if (!new_key->name) {
+			kfree(new_key);
+			ret = -ENOMEM;
+			goto out_stypes;
+		}
+
+		ret = sp_ft_insert(db, new_key, trans, variant);
+		if (ret) {
+			kfree(new_key->name);
+			kfree(new_key);
+			goto out_stypes;
+		}
+	}
+
+	if (old_trans)
+		sp_f.ebitmap_set_bit((char *)old_trans + sp_l.ft_stypes,
+				     src_val - 1, 0);
+
+out_count:
 	/* old policy versions write this count, new ones the table size */
-	sp_write_u32(db, sp_l.pd_ft_count,
-		     sp_read_u32(db, sp_l.pd_ft_count) + 1);
+	if (!old_trans)
+		sp_write_u32(db, sp_l.pd_ft_count,
+			     sp_read_u32(db, sp_l.pd_ft_count) + 1);
 
-	/* services.c skips the lookup when the parent type bit is clear */
-	return sp_f.ebitmap_set_bit((char *)db + sp_l.pd_ft_ttypes,
-				    sp_read_u32(tgt, sp_l.td_value), 1);
+	return 0;
+
+out_stypes:
+	sp_f.ebitmap_set_bit((char *)trans + sp_l.ft_stypes, src_val - 1, 0);
+out_trans:
+	kfree(trans);
+out_ttype:
+	if (!had_ttype)
+		sp_f.ebitmap_set_bit((char *)db + sp_l.pd_ft_ttypes,
+				     tgt_val, 0);
+	return ret;
 }
 
 /*
@@ -1655,29 +1730,40 @@ static __nocfi int sp_apply_domain_rules(void *db, const char *domain,
 			return ret;
 		sp_add_typeattribute(db, file, "file_type");
 		sp_add_typeattribute(db, file, "mlstrustedobject");
-		sp_add_rule(db, "domain", file, NULL, NULL, SP_AVTAB_ALLOWED,
-			    false);
+		ret = sp_add_rule(db, "domain", file, NULL, NULL,
+				   SP_AVTAB_ALLOWED, false);
+		if (ret)
+			return ret;
 	}
 
 	ret = sp_add_rule(db, domain, NULL, NULL, NULL, SP_AVTAB_ALLOWED,
 			  false);
 	if (ret)
 		return ret;
-	sp_add_rule(db, "init", domain, NULL, NULL, SP_AVTAB_ALLOWED, false);
+	ret = sp_add_rule(db, "init", domain, NULL, NULL, SP_AVTAB_ALLOWED,
+			   false);
+	if (ret && ret != -ENOENT)
+		return ret;
 
 	if (sp_l.pd_policyvers >= 0 &&
 	    sp_read_u32(db, sp_l.pd_policyvers) >=
 		    SP_POLICYDB_VERSION_XPERMS_IOCTL) {
-		for (i = 0; i < ARRAY_SIZE(sp_xperm_classes); i++)
-			sp_xperm_rule(db, domain, NULL, sp_xperm_classes[i],
-				      NULL, SP_AVTAB_XPERMS_ALLOWED, false);
+		for (i = 0; i < ARRAY_SIZE(sp_xperm_classes); i++) {
+			ret = sp_xperm_rule(db, domain, NULL,
+					    sp_xperm_classes[i], NULL,
+					    SP_AVTAB_XPERMS_ALLOWED, false);
+			if (ret && ret != -ENOENT)
+				return ret;
+		}
 	}
 
 	for (i = 0; i < ARRAY_SIZE(sp_companion_rules); i++) {
 		const struct sp_rule_line *r = &sp_companion_rules[i];
 
-		sp_add_rule(db, r->src, domain, r->cls, r->perm,
-			    SP_AVTAB_ALLOWED, false);
+		ret = sp_add_rule(db, r->src, domain, r->cls, r->perm,
+				   SP_AVTAB_ALLOWED, false);
+		if (ret && ret != -ENOENT)
+			return ret;
 	}
 	return 0;
 }
@@ -1717,16 +1803,21 @@ static __nocfi void *sp_dup_policy(void *old)
 	if (!alloc)
 		return ERR_PTR(-ENODATA);
 
-	data = vmalloc(alloc);
-	if (!data)
-		return ERR_PTR(-ENOMEM);
+	for (;;) {
+		data = vmalloc(alloc);
+		if (!data)
+			return ERR_PTR(-ENOMEM);
 
-	fp.data = data;
-	fp.len = alloc;
-	ret = sp_f.policydb_write(db, &fp);
-	if (ret) {
+		fp.data = data;
+		fp.len = alloc;
+		ret = sp_f.policydb_write(db, &fp);
+		if (!ret)
+			break;
 		vfree(data);
-		return ERR_PTR(ret);
+		if ((ret != -ENOMEM && ret != -ENOSPC && ret != -EINVAL) ||
+		    alloc >= SP_POLICYDB_MAX_LEN)
+			return ERR_PTR(ret);
+		alloc = min_t(size_t, alloc * 2, SP_POLICYDB_MAX_LEN);
 	}
 	len = alloc - fp.len;
 
@@ -1736,10 +1827,10 @@ static __nocfi void *sp_dup_policy(void *old)
 		u32 cfg;
 
 		memcpy(&cfg, (char *)data + SP_CONFIG_OFF, sizeof(cfg));
-		if (sp_l.pd_route >= 0 && sp_read_u32(db, sp_l.pd_route))
+		if (sp_l.pd_route >= 0 && sp_read_u8(db, sp_l.pd_route))
 			cfg |= SP_NETLINK_ROUTE;
 		if (sp_l.pd_getneigh >= 0 &&
-		    sp_read_u32(db, sp_l.pd_getneigh))
+		    sp_read_u8(db, sp_l.pd_getneigh))
 			cfg |= SP_NETLINK_GETNEIGH;
 		memcpy((char *)data + SP_CONFIG_OFF, &cfg, sizeof(cfg));
 	}
@@ -1870,9 +1961,11 @@ static __nocfi int sp_context_parse(void *db, void *sidtab, char *scontext,
 	while (*p && *p != ':')
 		p++;
 	oldc = *p;
-	*p++ = 0;
+	*p = 0;
+	if (oldc)
+		p++;
 	type = sp_sym_lookup(db, SP_SYM_TYPES, field);
-	if (!type || sp_read_u32(type, sp_l.td_attribute))
+	if (!type || sp_read_u8(type, sp_l.td_attribute))
 		return -EINVAL;
 	sp_write_u32(ctx, sp_l.se_type, sp_read_u32(type, sp_l.td_value));
 
@@ -1899,6 +1992,8 @@ static __nocfi int sp_context_render(void *db, void *ctx, char **scontext,
 	*scontext_len = 0;
 
 	if (sp_read_u32(ctx, sp_l.se_len)) {
+		if (!sp_read_ptr(ctx, sp_l.se_str))
+			return -EINVAL;
 		*scontext_len = sp_read_u32(ctx, sp_l.se_len);
 		*scontext = kstrdup(sp_read_ptr(ctx, sp_l.se_str), GFP_KERNEL);
 		return *scontext ? 0 : -ENOMEM;
@@ -2009,7 +2104,7 @@ static __nocfi int sp_compute_av_repl(void *db, void *sctx, void *tctx,
 					 SP_AVTAB_AUDITDENY)
 					avd->auditdeny &= node->datum.u.data;
 			}
-			if (sp_q.cond_av)
+			if (sp_q.cond_av && sp_l.pd_te_cond_avtab >= 0)
 				sp_q.cond_av((char *)db + sp_l.pd_te_cond_avtab,
 					     &key, avd, NULL);
 		}
@@ -2060,10 +2155,10 @@ static __nocfi int sp_policy_to_sid(void *pol, const char *scontext,
 	void *sidtab;
 	void *ctx;
 	char *copy;
-	u32 len;
+	size_t len;
 	int ret;
 
-	if (!pol || !scontext || !sid)
+	if (!pol || !scontext || !sid || scontext_len == U32_MAX)
 		return -EINVAL;
 	if (!sp_cap(SEPOLICY_CAP_SID))
 		return -ENODATA;
@@ -2169,26 +2264,30 @@ static __nocfi bool sp_policy_has_perm(void *pol, u32 ssid, u32 tsid,
 
 static __nocfi void *sp_backup_policy(void)
 {
-	void *pol;
+	struct mutex *lock;
+	void *pol = NULL;
 	void *sidtab;
 	int ret;
 
+	mutex_lock(&sp_tx_lock);
 	if (!sp_cap(SEPOLICY_CAP_BACKUP))
-		return NULL;
+		goto out_unlock;
 
+	lock = (struct mutex *)((char *)sp_state_addr + sp_l.st_policy_mutex);
+	mutex_lock(lock);
 	pol = sp_dup_policy(sp_live());
-	if (IS_ERR(pol))
-		return NULL;
+	mutex_unlock(lock);
+	if (IS_ERR(pol)) {
+		pol = NULL;
+		goto out_unlock;
+	}
 
 	sidtab = kzalloc(sp_l.size_sidtab, GFP_KERNEL);
-	if (!sidtab) {
-		sp_destroy_policy(pol);
-		return NULL;
-	}
+	if (!sidtab)
+		goto out_policy;
 	if (sp_q.sidtab_init(sidtab)) {
 		kfree(sidtab);
-		sp_destroy_policy(pol);
-		return NULL;
+		goto out_policy;
 	}
 	sp_write_ptr(pol, sp_l.sp_sidtab, sidtab);
 
@@ -2197,9 +2296,15 @@ static __nocfi void *sp_backup_policy(void)
 	if (ret) {
 		sp_q.sidtab_destroy(sidtab);
 		kfree(sidtab);
-		sp_destroy_policy(pol);
-		return NULL;
+		goto out_policy;
 	}
+	goto out_unlock;
+
+out_policy:
+	sp_destroy_policy(pol);
+	pol = NULL;
+out_unlock:
+	mutex_unlock(&sp_tx_lock);
 	return pol;
 }
 
@@ -2255,33 +2360,45 @@ int __nocfi sepolicy_init(unsigned long (*resolve)(const char *name))
 		sp_ti_owner = true;
 	}
 	sp_btf = ti_base();
-	if (!sp_btf)
-		return -ENODATA;
+	if (!sp_btf) {
+		ret = -ENODATA;
+		goto out;
+	}
 
 	ret = sp_layout_load();
 	if (ret) {
 		pr_info("[sepolicy] layout unavailable: %d\n", ret);
-		return ret;
+		goto out;
 	}
 	ret = sp_resolve_fns();
 	if (ret) {
 		pr_info("[sepolicy] symbols unavailable: %d\n", ret);
-		return ret;
+		goto out;
 	}
 
 	sp_state_addr = resolve("selinux_state");
-	if (!sp_state_addr)
-		return -ENODATA;
+	if (!sp_state_addr) {
+		ret = -ENODATA;
+		goto out;
+	}
 
 	sp_resolve_query();
 	sp_ready = true;
 	sp_caps_update();
 	return 0;
+
+out:
+	sepolicy_exit();
+	return ret;
 }
 
 void sepolicy_exit(void)
 {
-	sepolicy_rollback();
+	mutex_lock(&sp_tx_lock);
+	sp_destroy_policy(sp_work);
+	sp_work = NULL;
+	sp_work_base = NULL;
+	sp_work_seq = 0;
 	if (sp_ti_owner)
 		ti_exit();
 	sp_btf = NULL;
@@ -2293,6 +2410,7 @@ void sepolicy_exit(void)
 	memset(&sp_l, 0, sizeof(sp_l));
 	memset(&sp_f, 0, sizeof(sp_f));
 	memset(&sp_q, 0, sizeof(sp_q));
+	mutex_unlock(&sp_tx_lock);
 }
 
 void *sepolicy_live_policy(void)
@@ -2304,13 +2422,20 @@ void *sepolicy_live_policy(void)
 
 void *sepolicy_clone_policy(void)
 {
-	void *pol;
+	struct mutex *lock;
+	void *pol = NULL;
 
+	mutex_lock(&sp_tx_lock);
 	if (!sp_ready)
-		return NULL;
+		goto out_unlock;
+	lock = (struct mutex *)((char *)sp_state_addr + sp_l.st_policy_mutex);
+	mutex_lock(lock);
 	pol = sp_dup_policy(sp_live());
+	mutex_unlock(lock);
 	if (IS_ERR(pol))
-		return NULL;
+		pol = NULL;
+out_unlock:
+	mutex_unlock(&sp_tx_lock);
 	return pol;
 }
 
@@ -2323,40 +2448,77 @@ void sepolicy_free_policy(void *pol)
 
 int sepolicy_snapshot(void)
 {
+	struct mutex *lock;
+	void *base;
 	void *pol;
+	int ret;
 
-	if (!sp_ready)
-		return -ENODATA;
-	if (sp_work)
-		return -EBUSY;
+	mutex_lock(&sp_tx_lock);
+	if (!sp_ready) {
+		ret = -ENODATA;
+		goto out_unlock;
+	}
+	if (sp_work) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
 
-	pol = sp_dup_policy(sp_live());
-	if (IS_ERR(pol))
-		return PTR_ERR(pol);
-	sp_work = pol;
-	return 0;
+	lock = (struct mutex *)((char *)sp_state_addr + sp_l.st_policy_mutex);
+	mutex_lock(lock);
+	base = sp_live();
+	pol = sp_dup_policy(base);
+	if (IS_ERR(pol)) {
+		ret = PTR_ERR(pol);
+	} else {
+		sp_work = pol;
+		sp_work_base = base;
+		sp_work_seq = sp_l.sp_latest_granting >= 0 ?
+			      sp_read_u32(base, sp_l.sp_latest_granting) : 0;
+		ret = 0;
+	}
+	mutex_unlock(lock);
+out_unlock:
+	mutex_unlock(&sp_tx_lock);
+	return ret;
 }
 
 int __nocfi sepolicy_commit(void)
 {
 	struct mutex *lock;
-	void *state = (void *)sp_state_addr;
+	void *state;
 	void *old;
+	void *pol;
+	int ret;
 
-	if (!sp_ready)
-		return -ENODATA;
-	if (!sp_work)
-		return -EINVAL;
+	mutex_lock(&sp_tx_lock);
+	if (!sp_ready) {
+		ret = -ENODATA;
+		goto out_unlock;
+	}
 
+	state = (void *)sp_state_addr;
 	lock = (struct mutex *)((char *)state + sp_l.st_policy_mutex);
 	mutex_lock(lock);
-	old = sp_read_ptr(state, sp_l.st_policy);
+	if (!sp_work) {
+		ret = -EINVAL;
+		goto out_policy;
+	}
+	old = sp_live();
+	if (old != sp_work_base ||
+	    (sp_l.sp_latest_granting >= 0 &&
+	     sp_read_u32(old, sp_l.sp_latest_granting) != sp_work_seq)) {
+		ret = -ESTALE;
+		goto out_policy;
+	}
+
+	pol = sp_work;
+	sp_work = NULL;
+	sp_work_base = NULL;
+	sp_work_seq = 0;
 	rcu_assign_pointer(*(void __rcu **)((char *)state + sp_l.st_policy),
-			   sp_work);
+			   pol);
 	mutex_unlock(lock);
 	synchronize_rcu();
-
-	sp_work = NULL;
 	sp_destroy_policy(old);
 
 	sp_reset_avc();
@@ -2369,194 +2531,317 @@ int __nocfi sepolicy_commit(void)
 		((void (*)(void *, u32))sp_f.status_policyload)(state, 0);
 #endif
 	}
-	return 0;
+	ret = 0;
+	goto out_unlock;
+
+out_policy:
+	mutex_unlock(lock);
+out_unlock:
+	mutex_unlock(&sp_tx_lock);
+	return ret;
 }
 
 void sepolicy_rollback(void)
 {
-	if (!sp_work)
-		return;
+	mutex_lock(&sp_tx_lock);
 	sp_destroy_policy(sp_work);
 	sp_work = NULL;
+	sp_work_base = NULL;
+	sp_work_seq = 0;
+	mutex_unlock(&sp_tx_lock);
 }
 
 void *sepolicy_work_db(void)
 {
-	if (!sp_work)
-		return NULL;
-	return (char *)sp_work + sp_l.sp_policydb;
+	void *db;
+
+	mutex_lock(&sp_tx_lock);
+	db = sp_work_db_locked();
+	mutex_unlock(&sp_tx_lock);
+	return db;
 }
 
 int __nocfi sepolicy_add_allow(const char *s, const char *t, const char *c,
 		       const char *p)
 {
-	if (!sp_work)
-		return -EINVAL;
-	return sp_add_rule(sepolicy_work_db(), s, t, c, p, SP_AVTAB_ALLOWED,
-			   false);
+	void *db;
+	int ret;
+
+	mutex_lock(&sp_tx_lock);
+	db = sp_work_db_locked();
+	ret = db ? sp_add_rule(db, s, t, c, p, SP_AVTAB_ALLOWED, false) :
+		   -EINVAL;
+	mutex_unlock(&sp_tx_lock);
+	return ret;
 }
 
 int __nocfi sepolicy_del_allow(const char *s, const char *t, const char *c,
 		       const char *p)
 {
-	if (!sp_work)
-		return -EINVAL;
-	return sp_add_rule(sepolicy_work_db(), s, t, c, p, SP_AVTAB_ALLOWED,
-			   true);
+	void *db;
+	int ret;
+
+	mutex_lock(&sp_tx_lock);
+	db = sp_work_db_locked();
+	ret = db ? sp_add_rule(db, s, t, c, p, SP_AVTAB_ALLOWED, true) :
+		   -EINVAL;
+	mutex_unlock(&sp_tx_lock);
+	return ret;
 }
 
 int __nocfi sepolicy_add_auditallow(const char *s, const char *t, const char *c,
 			    const char *p)
 {
-	if (!sp_work)
-		return -EINVAL;
-	return sp_add_rule(sepolicy_work_db(), s, t, c, p,
-			   SP_AVTAB_AUDITALLOW, false);
+	void *db;
+	int ret;
+
+	mutex_lock(&sp_tx_lock);
+	db = sp_work_db_locked();
+	ret = db ? sp_add_rule(db, s, t, c, p, SP_AVTAB_AUDITALLOW, false) :
+		   -EINVAL;
+	mutex_unlock(&sp_tx_lock);
+	return ret;
 }
 
 int __nocfi sepolicy_add_dontaudit(const char *s, const char *t, const char *c,
 			   const char *p)
 {
-	if (!sp_work)
-		return -EINVAL;
-	return sp_add_rule(sepolicy_work_db(), s, t, c, p, SP_AVTAB_AUDITDENY,
-			   true);
+	void *db;
+	int ret;
+
+	mutex_lock(&sp_tx_lock);
+	db = sp_work_db_locked();
+	ret = db ? sp_add_rule(db, s, t, c, p, SP_AVTAB_AUDITDENY, true) :
+		   -EINVAL;
+	mutex_unlock(&sp_tx_lock);
+	return ret;
 }
 
 int __nocfi sepolicy_add_xperm(const char *s, const char *t, const char *c,
 		       const char *range)
 {
-	if (!sp_work)
-		return -EINVAL;
-	return sp_xperm_rule(sepolicy_work_db(), s, t, c, range,
-			     SP_AVTAB_XPERMS_ALLOWED, false);
+	void *db;
+	int ret;
+
+	mutex_lock(&sp_tx_lock);
+	db = sp_work_db_locked();
+	ret = db ? sp_xperm_rule(db, s, t, c, range,
+				 SP_AVTAB_XPERMS_ALLOWED, false) : -EINVAL;
+	mutex_unlock(&sp_tx_lock);
+	return ret;
 }
 
 int __nocfi sepolicy_add_auditallowxperm(const char *s, const char *t,
 				 const char *c, const char *range)
 {
-	if (!sp_work)
-		return -EINVAL;
-	return sp_xperm_rule(sepolicy_work_db(), s, t, c, range,
-			     SP_AVTAB_XPERMS_AUDITALLOW, false);
+	void *db;
+	int ret;
+
+	mutex_lock(&sp_tx_lock);
+	db = sp_work_db_locked();
+	ret = db ? sp_xperm_rule(db, s, t, c, range,
+				 SP_AVTAB_XPERMS_AUDITALLOW, false) : -EINVAL;
+	mutex_unlock(&sp_tx_lock);
+	return ret;
 }
 
 int __nocfi sepolicy_add_dontauditxperm(const char *s, const char *t,
 				const char *c, const char *range)
 {
-	if (!sp_work)
-		return -EINVAL;
-	return sp_xperm_rule(sepolicy_work_db(), s, t, c, range,
-			     SP_AVTAB_XPERMS_DONTAUDIT, false);
+	void *db;
+	int ret;
+
+	mutex_lock(&sp_tx_lock);
+	db = sp_work_db_locked();
+	ret = db ? sp_xperm_rule(db, s, t, c, range,
+				 SP_AVTAB_XPERMS_DONTAUDIT, false) : -EINVAL;
+	mutex_unlock(&sp_tx_lock);
+	return ret;
 }
 
 int __nocfi sepolicy_del_xperm(const char *s, const char *t, const char *c,
 		       const char *range)
 {
-	if (!sp_work)
-		return -EINVAL;
-	return sp_xperm_rule(sepolicy_work_db(), s, t, c, range,
-			     SP_AVTAB_XPERMS_ALLOWED, true);
+	void *db;
+	int ret;
+
+	mutex_lock(&sp_tx_lock);
+	db = sp_work_db_locked();
+	ret = db ? sp_xperm_rule(db, s, t, c, range,
+				 SP_AVTAB_XPERMS_ALLOWED, true) : -EINVAL;
+	mutex_unlock(&sp_tx_lock);
+	return ret;
 }
 
 int __nocfi sepolicy_add_type(const char *name, bool attr)
 {
-	if (!sp_work || !name)
-		return -EINVAL;
-	return sp_add_type(sepolicy_work_db(), name, attr);
+	void *db;
+	int ret;
+
+	mutex_lock(&sp_tx_lock);
+	db = sp_work_db_locked();
+	ret = db && name ? sp_add_type(db, name, attr) : -EINVAL;
+	mutex_unlock(&sp_tx_lock);
+	return ret;
 }
 
 int __nocfi sepolicy_del_type(const char *name)
 {
-	if (!sp_work || !name)
-		return -EINVAL;
-	return sp_del_type(sepolicy_work_db(), name);
+	void *db;
+	int ret;
+
+	mutex_lock(&sp_tx_lock);
+	db = sp_work_db_locked();
+	ret = db && name ? sp_del_type(db, name) : -EINVAL;
+	mutex_unlock(&sp_tx_lock);
+	return ret;
 }
 
 int __nocfi sepolicy_add_typeattribute(const char *type, const char *attr)
 {
-	if (!sp_work || !type || !attr)
-		return -EINVAL;
-	return sp_add_typeattribute(sepolicy_work_db(), type, attr);
+	void *db;
+	int ret;
+
+	mutex_lock(&sp_tx_lock);
+	db = sp_work_db_locked();
+	ret = db && type && attr ? sp_add_typeattribute(db, type, attr) :
+					 -EINVAL;
+	mutex_unlock(&sp_tx_lock);
+	return ret;
 }
 
 int __nocfi sepolicy_del_typeattribute(const char *type, const char *attr)
 {
-	if (!sp_work || !type || !attr)
-		return -EINVAL;
-	return sp_del_typeattribute(sepolicy_work_db(), type, attr);
+	void *db;
+	int ret;
+
+	mutex_lock(&sp_tx_lock);
+	db = sp_work_db_locked();
+	ret = db && type && attr ? sp_del_typeattribute(db, type, attr) :
+					 -EINVAL;
+	mutex_unlock(&sp_tx_lock);
+	return ret;
 }
 
 int __nocfi sepolicy_del_auditallow(const char *s, const char *t, const char *c,
 			    const char *p)
 {
-	if (!sp_work)
-		return -EINVAL;
-	return sp_add_rule(sepolicy_work_db(), s, t, c, p,
-			   SP_AVTAB_AUDITALLOW, true);
+	void *db;
+	int ret;
+
+	mutex_lock(&sp_tx_lock);
+	db = sp_work_db_locked();
+	ret = db ? sp_add_rule(db, s, t, c, p, SP_AVTAB_AUDITALLOW, true) :
+		   -EINVAL;
+	mutex_unlock(&sp_tx_lock);
+	return ret;
 }
 
 int __nocfi sepolicy_del_dontaudit(const char *s, const char *t, const char *c,
 			   const char *p)
 {
-	if (!sp_work)
-		return -EINVAL;
-	return sp_add_rule(sepolicy_work_db(), s, t, c, p, SP_AVTAB_AUDITDENY,
-			   false);
+	void *db;
+	int ret;
+
+	mutex_lock(&sp_tx_lock);
+	db = sp_work_db_locked();
+	ret = db ? sp_add_rule(db, s, t, c, p, SP_AVTAB_AUDITDENY, false) :
+		   -EINVAL;
+	mutex_unlock(&sp_tx_lock);
+	return ret;
 }
 
 int __nocfi sepolicy_set_permissive(const char *type, bool permissive)
 {
-	if (!sp_work)
-		return -EINVAL;
-	return sp_set_permissive(sepolicy_work_db(), type, permissive);
+	void *db;
+	int ret;
+
+	mutex_lock(&sp_tx_lock);
+	db = sp_work_db_locked();
+	ret = db ? sp_set_permissive(db, type, permissive) : -EINVAL;
+	mutex_unlock(&sp_tx_lock);
+	return ret;
 }
 
-int __nocfi sepolicy_type_transition(const char *s, const char *t, const char *c,
-			     const char *def)
+int __nocfi sepolicy_type_transition(const char *s, const char *t,
+			     const char *c, const char *def)
 {
-	if (!sp_work || !s || !t || !c || !def)
-		return -EINVAL;
-	return sp_type_rule(sepolicy_work_db(), s, t, c, def,
-			    SP_AVTAB_TRANSITION);
+	void *db;
+	int ret;
+
+	mutex_lock(&sp_tx_lock);
+	db = sp_work_db_locked();
+	ret = db && s && t && c && def ?
+		sp_type_rule(db, s, t, c, def, SP_AVTAB_TRANSITION) : -EINVAL;
+	mutex_unlock(&sp_tx_lock);
+	return ret;
 }
 
 int __nocfi sepolicy_type_change(const char *s, const char *t, const char *c,
 			 const char *def)
 {
-	if (!sp_work || !s || !t || !c || !def)
-		return -EINVAL;
-	return sp_type_rule(sepolicy_work_db(), s, t, c, def, SP_AVTAB_CHANGE);
+	void *db;
+	int ret;
+
+	mutex_lock(&sp_tx_lock);
+	db = sp_work_db_locked();
+	ret = db && s && t && c && def ?
+		sp_type_rule(db, s, t, c, def, SP_AVTAB_CHANGE) : -EINVAL;
+	mutex_unlock(&sp_tx_lock);
+	return ret;
 }
 
 int __nocfi sepolicy_type_member(const char *s, const char *t, const char *c,
 			 const char *def)
 {
-	if (!sp_work || !s || !t || !c || !def)
-		return -EINVAL;
-	return sp_type_rule(sepolicy_work_db(), s, t, c, def, SP_AVTAB_MEMBER);
+	void *db;
+	int ret;
+
+	mutex_lock(&sp_tx_lock);
+	db = sp_work_db_locked();
+	ret = db && s && t && c && def ?
+		sp_type_rule(db, s, t, c, def, SP_AVTAB_MEMBER) : -EINVAL;
+	mutex_unlock(&sp_tx_lock);
+	return ret;
 }
 
-int __nocfi sepolicy_filename_trans(const char *s, const char *t, const char *c,
-			    const char *def, const char *name)
+int __nocfi sepolicy_filename_trans(const char *s, const char *t,
+			    const char *c, const char *def,
+			    const char *name)
 {
-	if (!sp_work)
-		return -EINVAL;
-	return sp_filename_trans(sepolicy_work_db(), s, t, c, def, name);
+	void *db;
+	int ret;
+
+	mutex_lock(&sp_tx_lock);
+	db = sp_work_db_locked();
+	ret = db ? sp_filename_trans(db, s, t, c, def, name) : -EINVAL;
+	mutex_unlock(&sp_tx_lock);
+	return ret;
 }
 
 int __nocfi sepolicy_apply_domain_rules(const char *domain, const char *file)
 {
-	if (!sp_work || !domain)
-		return -EINVAL;
-	return sp_apply_domain_rules(sepolicy_work_db(), domain, file);
+	void *db;
+	int ret;
+
+	mutex_lock(&sp_tx_lock);
+	db = sp_work_db_locked();
+	ret = db && domain ? sp_apply_domain_rules(db, domain, file) : -EINVAL;
+	mutex_unlock(&sp_tx_lock);
+	return ret;
 }
 
 bool sepolicy_type_exists(const char *type)
 {
-	if (!sp_work || !type)
-		return false;
-	return sp_sym_lookup(sepolicy_work_db(), SP_SYM_TYPES, type) != NULL;
+	void *db;
+	bool exists;
+
+	mutex_lock(&sp_tx_lock);
+	db = sp_work_db_locked();
+	exists = db && type &&
+		 sp_sym_lookup(db, SP_SYM_TYPES, type) != NULL;
+	mutex_unlock(&sp_tx_lock);
+	return exists;
 }
 
 bool sepolicy_query_ready(void)
