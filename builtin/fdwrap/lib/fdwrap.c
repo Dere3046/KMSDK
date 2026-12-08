@@ -246,6 +246,9 @@ static char *fdw_dentry_dname(struct dentry *dentry, char *buffer, int buflen)
 {
 	struct path *saved = dentry->d_fsdata;
 
+	if (!saved) {
+		return ERR_PTR(-ENOENT);
+	}
 	return fdw_call_d_path(saved, buffer, buflen);
 }
 
@@ -253,8 +256,10 @@ static void fdw_dentry_release(struct dentry *dentry)
 {
 	struct path *saved = dentry->d_fsdata;
 
-	fdw_call_path_put(saved);
-	kfree(saved);
+	if (saved) {
+		fdw_call_path_put(saved);
+		kfree(saved);
+	}
 }
 
 static const struct dentry_operations fdw_dentry_ops = {
@@ -267,6 +272,15 @@ static struct file *fdw_wrapper_orig(struct file *filp)
 	struct fdw_wrapper *wrapper = filp->private_data;
 
 	return wrapper->orig;
+}
+
+static struct file *fdw_unwrap(struct file *filp)
+{
+	if (filp && filp->f_path.dentry &&
+	    filp->f_path.dentry->d_op == &fdw_dentry_ops) {
+		return fdw_wrapper_orig(filp);
+	}
+	return filp;
 }
 
 static loff_t fdw_wrapper_llseek(struct file *filp, loff_t offset, int whence)
@@ -522,32 +536,27 @@ static ssize_t fdw_wrapper_copy_file_range(struct file *file_in, loff_t pos_in,
 					   loff_t pos_out, size_t len,
 					   unsigned int flags)
 {
-	struct file *orig = fdw_wrapper_orig(file_out);
+	struct file *in = fdw_unwrap(file_in);
+	struct file *out = fdw_unwrap(file_out);
 
-	return orig->f_op->copy_file_range(file_in, pos_in, orig, pos_out, len,
-					   flags);
+	return out->f_op->copy_file_range(in, pos_in, out, pos_out, len,
+					flags);
 }
 
 /*
- * REMAP_FILE_DEDUP runs the check on file_out, everything else on file_in
+ * dedup runs the check on file_out, everything else on file_in
  */
 static loff_t fdw_wrapper_remap_file_range(struct file *file_in, loff_t pos_in,
 					   struct file *file_out,
 					   loff_t pos_out, loff_t len,
 					   unsigned int remap_flags)
 {
-	struct file *orig;
-	struct file *other;
+	struct file *in = fdw_unwrap(file_in);
+	struct file *out = fdw_unwrap(file_out);
+	struct file *ops_file = (remap_flags & REMAP_FILE_DEDUP) ? out : in;
 
-	if (remap_flags & REMAP_FILE_DEDUP) {
-		orig = fdw_wrapper_orig(file_out);
-		other = file_in;
-	} else {
-		orig = fdw_wrapper_orig(file_in);
-		other = file_out;
-	}
-	return orig->f_op->remap_file_range(orig, pos_in, other, pos_out, len,
-					    remap_flags);
+	return ops_file->f_op->remap_file_range(in, pos_in, out, pos_out, len,
+					      remap_flags);
 }
 
 static int fdw_wrapper_fadvise(struct file *filp, loff_t offset, loff_t len,
@@ -612,6 +621,7 @@ static int fdw_wrapper_open(struct inode *inode, struct file *filp)
 		fdw_wrapper_put(wrapper);
 		return -ENOENT;
 	}
+	fdw_call_fput(orig);
 	filp->private_data = wrapper;
 	replace_fops(filp, fops);
 	atomic_inc(&fdw_live);
@@ -1059,8 +1069,10 @@ void fdw_exit(void)
 		return;
 	}
 	live = atomic_read(&fdw_live);
-	if (live) {
+	if (live > 0) {
+		fdw_ready = false;
 		pr_warn("fdwrap: %d wrapper file still open\n", live);
+		return;
 	}
 	fdw_reset();
 }

@@ -9,6 +9,7 @@
 #include <linux/module.h>
 #include <linux/fs.h>
 #include <linux/file.h>
+#include <linux/mutex.h>
 #include <linux/namei.h>
 #include <linux/cred.h>
 #include <linux/capability.h>
@@ -131,35 +132,35 @@ int kfile_init(void)
 
 	addr = hk_resolve("filp_open");
 	if (!addr)
-		return -ENODATA;
+		goto err_exit;
 	kf_filp_open = (struct file *(*)(const char *, int, umode_t))addr;
 
 	addr = hk_resolve("kernel_read");
 	if (!addr)
-		return -ENODATA;
+		goto err_exit;
 	kf_kernel_read = (ssize_t (*)(struct file *, void *, size_t,
 				      loff_t *))addr;
 
 	addr = hk_resolve("kernel_write");
 	if (!addr)
-		return -ENODATA;
+		goto err_exit;
 	kf_kernel_write = (ssize_t (*)(struct file *, const void *, size_t,
 				       loff_t *))addr;
 
 	addr = hk_resolve("filp_close");
 	if (!addr)
-		return -ENODATA;
+		goto err_exit;
 	kf_filp_close = (int (*)(struct file *, fl_owner_t))addr;
 
 	addr = hk_resolve("kern_path");
 	if (!addr)
-		return -ENODATA;
+		goto err_exit;
 	kf_kern_path = (int (*)(const char *, unsigned int,
 				struct path *))addr;
 
 	addr = hk_resolve("path_put");
 	if (!addr)
-		return -ENODATA;
+		goto err_exit;
 	kf_path_put = (void (*)(struct path *))addr;
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
@@ -168,10 +169,14 @@ int kfile_init(void)
 	addr = hk_resolve("dentry_open");
 #endif
 	if (!addr)
-		return -ENODATA;
+		goto err_exit;
 	kf_dentry_open = (struct file *(*)(const struct path *, int,
 					   const struct cred *))addr;
 	return 0;
+
+err_exit:
+	kfile_exit();
+	return -ENODATA;
 }
 
 void kfile_exit(void)
@@ -199,6 +204,8 @@ ssize_t kfile_read(const char *path, void *buf, size_t len)
 	loff_t off = 0;
 	ssize_t ret;
 
+	if (!path || (len && !buf))
+		return -EINVAL;
 	if (!kf_cred)
 		return -ENODATA;
 
@@ -222,6 +229,8 @@ ssize_t kfile_write(const char *path, const void *buf, size_t len,
 	loff_t off = 0;
 	ssize_t ret;
 
+	if (!path || (len && !buf))
+		return -EINVAL;
 	if (!kf_cred)
 		return -ENODATA;
 
@@ -243,6 +252,8 @@ int kfile_exist(const char *path)
 	struct path p;
 	int ret;
 
+	if (!path)
+		return -EINVAL;
 	if (!kf_cred)
 		return -ENODATA;
 
@@ -267,7 +278,9 @@ struct kfile_handle *kfile_open(const char *path, bool nonotify)
 	int flags = O_RDONLY | O_NOATIME;
 	int ret;
 
-	if (!path || !kf_cred || !kf_dentry_open)
+	if (!path)
+		return ERR_PTR(-EINVAL);
+	if (!kf_cred || !kf_dentry_open)
 		return ERR_PTR(-ENODATA);
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 14, 0)
@@ -304,7 +317,7 @@ void kfile_close(struct kfile_handle *h)
 {
 	if (!h)
 		return;
-	if (h->fp)
+	if (h->fp && kf_filp_close)
 		kf_call_close(h->fp);
 	kfree(h);
 }
@@ -322,6 +335,8 @@ ssize_t kfile_pread(struct kfile_handle *h, void *buf, size_t len, loff_t pos)
 		return -EINVAL;
 	if (pos < 0)
 		return -EINVAL;
+	if (!kf_kernel_read)
+		return -ENODATA;
 	return kf_call_read(h->fp, buf, len, &pos);
 }
 
@@ -353,10 +368,13 @@ struct kfile_rc_slot {
 	struct file_operations ops;
 };
 
+static DEFINE_MUTEX(kfile_rc_lock);
 static struct kfile_rc_slot kfile_rc_slots[KFILE_RC_MAX];
 static struct kfile_rc_cfg kfile_rc_cfg;
 static bool kfile_rc_ready;
 static bool kfile_rc_on;
+
+static int kfile_rc_stop_locked(void);
 
 static void kfile_rc_log(const char *text, long value)
 {
@@ -378,7 +396,7 @@ static struct kfile_rc_slot *kfile_rc_lookup(struct file *file)
 	if (!file)
 		return NULL;
 	for (i = 0; i < KFILE_RC_MAX; i++) {
-		if (kfile_rc_slots[i].file &&
+		if (READ_ONCE(kfile_rc_slots[i].file) &&
 		    file->f_op == &kfile_rc_slots[i].ops)
 			return &kfile_rc_slots[i];
 	}
@@ -421,6 +439,8 @@ static ssize_t kfile_rc_tail_iter(struct kfile_rc_slot *slot,
 	if (!length)
 		return 0;
 	copied = copy_to_iter(slot->content + offset, length, to);
+	if (!copied)
+		return -EFAULT;
 	*pos += copied;
 	return copied;
 }
@@ -468,13 +488,27 @@ static int kfile_rc_install(struct file *file, const char *content,
 {
 	const struct file_operations *orig_ops;
 	struct kfile_rc_slot *slot;
+	int ret = 0;
 	int i;
 
+	mutex_lock(&kfile_rc_lock);
+	if (!kfile_rc_ready || !kfile_rc_on) {
+		ret = -ENODATA;
+		goto out;
+	}
+	if (kfile_rc_lookup(file)) {
+		ret = -EALREADY;
+		goto out;
+	}
 	orig_ops = file->f_op;
-	if (!orig_ops)
-		return -EINVAL;
-	if (!orig_ops->read && !orig_ops->read_iter)
-		return -EOPNOTSUPP;
+	if (!orig_ops) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if (!orig_ops->read && !orig_ops->read_iter) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
 
 	slot = NULL;
 	for (i = 0; i < KFILE_RC_MAX; i++) {
@@ -483,10 +517,11 @@ static int kfile_rc_install(struct file *file, const char *content,
 			break;
 		}
 	}
-	if (!slot)
-		return -ENOSPC;
+	if (!slot) {
+		ret = -ENOSPC;
+		goto out;
+	}
 
-	slot->file = file;
 	slot->orig_ops = orig_ops;
 	slot->orig_read = orig_ops->read;
 	slot->orig_read_iter = orig_ops->read_iter;
@@ -499,51 +534,69 @@ static int kfile_rc_install(struct file *file, const char *content,
 	if (slot->orig_read_iter)
 		slot->ops.read_iter = kfile_rc_read_iter;
 	get_file(file);
+	smp_wmb();
+	WRITE_ONCE(slot->file, file);
 	file->f_op = &slot->ops;
-	return 0;
+out:
+	mutex_unlock(&kfile_rc_lock);
+	return ret;
 }
 
 int kfile_rc_init(const struct kfile_rc_cfg *cfg)
 {
+	int ret = 0;
+
 	if (!cfg || !cfg->match_file || !cfg->content_get)
 		return -EINVAL;
-	if (kfile_rc_ready)
-		return -EALREADY;
 
+	mutex_lock(&kfile_rc_lock);
+	if (kfile_rc_ready) {
+		ret = -EALREADY;
+		goto out;
+	}
 	kfile_rc_cfg = *cfg;
-	kfile_rc_ready = true;
-	return 0;
+	WRITE_ONCE(kfile_rc_ready, true);
+out:
+	mutex_unlock(&kfile_rc_lock);
+	return ret;
 }
 
 void kfile_rc_exit(void)
 {
-	kfile_rc_stop();
+	mutex_lock(&kfile_rc_lock);
+	kfile_rc_stop_locked();
 	memset(&kfile_rc_cfg, 0, sizeof(kfile_rc_cfg));
-	kfile_rc_ready = false;
+	WRITE_ONCE(kfile_rc_ready, false);
+	mutex_unlock(&kfile_rc_lock);
 }
 
 int kfile_rc_start(void)
 {
-	int ret;
+	int ret = 0;
 
-	if (!kfile_rc_ready)
-		return -ENODATA;
+	mutex_lock(&kfile_rc_lock);
+	if (!kfile_rc_ready) {
+		ret = -ENODATA;
+		goto out;
+	}
 	if (kfile_rc_on)
-		return 0;
+		goto out;
 
 	if (kfile_rc_cfg.hook_add) {
 		ret = kfile_rc_cfg.hook_add(kfile_rc_cfg.priv);
 		if (ret) {
 			kfile_rc_log("hook refused", ret);
-			return ret;
+			goto out;
 		}
 	}
 
-	kfile_rc_on = true;
-	return 0;
+	WRITE_ONCE(kfile_rc_on, true);
+out:
+	mutex_unlock(&kfile_rc_lock);
+	return ret;
 }
 
-int kfile_rc_stop(void)
+static int kfile_rc_stop_locked(void)
 {
 	struct kfile_rc_slot *slot;
 	int i;
@@ -554,7 +607,7 @@ int kfile_rc_stop(void)
 		return 0;
 
 	/* a hook call arriving from here on finds nothing to install */
-	kfile_rc_on = false;
+	WRITE_ONCE(kfile_rc_on, false);
 
 	/* every proxy goes back in one pass, nothing in it can fail */
 	for (i = 0; i < KFILE_RC_MAX; i++) {
@@ -577,13 +630,23 @@ int kfile_rc_stop(void)
 	return 0;
 }
 
+int kfile_rc_stop(void)
+{
+	int ret;
+
+	mutex_lock(&kfile_rc_lock);
+	ret = kfile_rc_stop_locked();
+	mutex_unlock(&kfile_rc_lock);
+	return ret;
+}
+
 int kfile_rc_proxy(struct file *file)
 {
 	const char *content;
 	size_t length = 0;
 	int ret;
 
-	if (!kfile_rc_ready || !kfile_rc_on)
+	if (!READ_ONCE(kfile_rc_ready) || !READ_ONCE(kfile_rc_on))
 		return -ENODATA;
 	if (!file)
 		return -EINVAL;
@@ -603,6 +666,8 @@ int kfile_rc_proxy(struct file *file)
 		if (kfile_rc_cfg.content_put)
 			kfile_rc_cfg.content_put(content, length,
 						 kfile_rc_cfg.priv);
+		if (ret == -EALREADY)
+			return 0;
 		kfile_rc_log("proxy refused", ret);
 		return ret;
 	}

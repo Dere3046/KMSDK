@@ -8,6 +8,7 @@
 #include <linux/slab.h>
 #include <linux/list.h>
 #include <linux/spinlock.h>
+#include <linux/workqueue.h>
 #include <linux/mutex.h>
 #include <linux/pid.h>
 #include <linux/sched.h>
@@ -26,6 +27,12 @@
 #define HWB_REGSET_GET 0x4204
 #define NT_ARM_HW_BREAK 0x402
 #define NT_ARM_HW_WATCH 0x403
+
+struct hwbp_node {
+	struct hwbp pub;
+	struct work_struct disable_work;
+	bool removing;
+};
 
 static struct perf_event *(*hwb_register_bp)(struct perf_event_attr *attr,
 					     void (*cb)(struct perf_event *,
@@ -66,43 +73,51 @@ struct hwb_ptrace_ctx {
 
 static struct hk_kretprobe hwb_krp;
 
-static struct hwbp *hwb_find(struct perf_event *ev)
+static void hwb_disable_work(struct work_struct *work)
 {
-	struct hwbp *bp;
+	struct hwbp_node *node = container_of(work, struct hwbp_node,
+					    disable_work);
+	struct perf_event *ev;
+	struct perf_event_attr attr;
 	unsigned long flags;
 
 	spin_lock_irqsave(&hwb_lock, flags);
-	list_for_each_entry(bp, &hwb_list, list) {
-		if (bp->ev == ev) {
-			spin_unlock_irqrestore(&hwb_lock, flags);
-			return bp;
-		}
+	if (READ_ONCE(node->removing) || !node->pub.ev) {
+		spin_unlock_irqrestore(&hwb_lock, flags);
+		return;
 	}
+	ev = node->pub.ev;
 	spin_unlock_irqrestore(&hwb_lock, flags);
-	return NULL;
+
+	if (!hwb_modify_bp)
+		return;
+	attr = ev->attr;
+	attr.disabled = 1;
+	hwb_mod(ev, &attr);
 }
 
 static void hwb_handler(struct perf_event *ev, struct perf_sample_data *data,
 			struct pt_regs *regs)
 {
-	struct hwbp *bp;
+	struct hwbp_node *node = ev->overflow_handler_context;
+	unsigned long flags;
 
-	bp = hwb_find(ev);
-	if (!bp)
+	if (!node)
 		return;
 
-	if (bp->hook_pc) {
-		regs->pc = bp->hook_pc;
-		return;
+	spin_lock_irqsave(&hwb_lock, flags);
+	if (READ_ONCE(node->removing))
+		goto out;
+	if (node->pub.hook_pc) {
+		regs->pc = node->pub.hook_pc;
+	} else if (!ev->attr.disabled) {
+		/* the callback can run before hwb_reg returns */
+		if (!node->pub.ev)
+			node->pub.ev = ev;
+		schedule_work(&node->disable_work);
 	}
-
-	if (ev->attr.disabled == 0) {
-		struct perf_event_attr attr = ev->attr;
-
-		attr.disabled = 1;
-		if (hwb_modify_bp)
-			hwb_mod(ev, &attr);
-	}
+out:
+	spin_unlock_irqrestore(&hwb_lock, flags);
 }
 
 int hwbp_init(void)
@@ -111,35 +126,46 @@ int hwbp_init(void)
 
 	addr = hk_resolve("register_user_hw_breakpoint");
 	if (!addr)
-		return -ENODATA;
+		goto fail;
 	hwb_register_bp = (void *)addr;
 
 	addr = hk_resolve("unregister_hw_breakpoint");
 	if (!addr)
-		return -ENODATA;
+		goto fail;
 	hwb_unregister_bp = (void *)addr;
 
 	addr = hk_resolve("modify_user_hw_breakpoint");
 	if (!addr)
-		return -ENODATA;
+		goto fail;
 	hwb_modify_bp = (int (*)(struct perf_event *,
 				 struct perf_event_attr *))addr;
 	return 0;
+
+fail:
+	hwb_register_bp = NULL;
+	hwb_unregister_bp = NULL;
+	hwb_modify_bp = NULL;
+	return -ENODATA;
 }
 
 void hwbp_exit(void)
 {
 	struct hwbp *bp, *tmp;
+	struct hwbp_node *node;
 	unsigned long flags;
 
 	hwbp_anti_stop();
 	spin_lock_irqsave(&hwb_lock, flags);
 	list_for_each_entry_safe(bp, tmp, &hwb_list, list) {
-		list_del(&bp->list);
+		node = container_of(bp, struct hwbp_node, pub);
+		WRITE_ONCE(node->removing, true);
+		list_del(&node->pub.list);
 		spin_unlock_irqrestore(&hwb_lock, flags);
+		cancel_work_sync(&node->disable_work);
 		if (hwb_unregister_bp)
-			hwb_unreg(bp->ev);
-		kfree(bp);
+			hwb_unreg(node->pub.ev);
+		cancel_work_sync(&node->disable_work);
+		kfree(node);
 		spin_lock_irqsave(&hwb_lock, flags);
 	}
 	spin_unlock_irqrestore(&hwb_lock, flags);
@@ -155,7 +181,7 @@ int hwbp_add(pid_t pid, unsigned long addr, int type, int len,
 	struct pid *pid_struct;
 	struct task_struct *task;
 	struct perf_event *ev;
-	struct hwbp *bp;
+	struct hwbp_node *node;
 	unsigned long flags;
 	int ret;
 
@@ -170,6 +196,14 @@ int hwbp_add(pid_t pid, unsigned long addr, int type, int len,
 	if (!task)
 		return -ESRCH;
 
+	node = kzalloc(sizeof(*node), GFP_KERNEL);
+	if (!node) {
+		put_task_struct(task);
+		return -ENOMEM;
+	}
+	INIT_WORK(&node->disable_work, hwb_disable_work);
+	node->pub.addr = addr;
+
 	memset(&attr, 0, sizeof(attr));
 	attr.type = PERF_TYPE_BREAKPOINT;
 	attr.size = sizeof(attr);
@@ -178,43 +212,42 @@ int hwbp_add(pid_t pid, unsigned long addr, int type, int len,
 	attr.bp_type = type;
 	attr.disabled = 0;
 
-	ev = hwb_reg(&attr, hwb_handler, NULL, task);
+	ev = hwb_reg(&attr, hwb_handler, node, task);
 	put_task_struct(task);
-	if (IS_ERR(ev)) {
-		ret = PTR_ERR(ev);
-		if (ret == 0)
-			ret = -EINVAL;
+	if (IS_ERR_OR_NULL(ev)) {
+		ret = ev ? PTR_ERR(ev) : -EINVAL;
+		kfree(node);
 		return ret;
 	}
 
-	bp = kzalloc(sizeof(*bp), GFP_KERNEL);
-	if (!bp) {
-		hwb_unreg(ev);
-		return -ENOMEM;
-	}
-	bp->ev = ev;
-	bp->addr = addr;
-
 	spin_lock_irqsave(&hwb_lock, flags);
-	list_add_tail(&bp->list, &hwb_list);
+	if (!node->pub.ev)
+		node->pub.ev = ev;
+	list_add_tail(&node->pub.list, &hwb_list);
 	spin_unlock_irqrestore(&hwb_lock, flags);
 
-	*out = bp;
+	*out = &node->pub;
 	return 0;
 }
 
 int hwbp_del(struct hwbp *bp)
 {
+	struct hwbp_node *node;
 	unsigned long flags;
 
 	if (!bp)
 		return -EINVAL;
+	node = container_of(bp, struct hwbp_node, pub);
 
 	spin_lock_irqsave(&hwb_lock, flags);
-	list_del(&bp->list);
+	WRITE_ONCE(node->removing, true);
+	list_del(&node->pub.list);
 	spin_unlock_irqrestore(&hwb_lock, flags);
-	hwb_unreg(bp->ev);
-	kfree(bp);
+	cancel_work_sync(&node->disable_work);
+	if (hwb_unregister_bp)
+		hwb_unreg(node->pub.ev);
+	cancel_work_sync(&node->disable_work);
+	kfree(node);
 	return 0;
 }
 
@@ -276,17 +309,22 @@ static int hwb_ptrace_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	size_t sz;
 	int i;
 
+	if ((long)regs->regs[0] < 0)
+		return 0;
 	if (!ctx->iov.iov_base || !ctx->iov.iov_len)
 		return 0;
 
 	sz = min_t(size_t, ctx->iov.iov_len, sizeof(state));
 	if (!access_ok((void __user *)ctx->iov.iov_base, sz))
 		return 0;
+	memset(&state, 0, sizeof(state));
 	if (copy_from_user(&state, (void __user *)ctx->iov.iov_base, sz))
 		return 0;
 
 	spin_lock_irqsave(&hwb_lock, flags);
 	for (i = 0; i < 16; i++) {
+		if (offsetof(struct user_hwdebug_state, dbg_regs[i + 1]) > sz)
+			break;
 		if (!state.dbg_regs[i].addr)
 			continue;
 		list_for_each_entry(bp, &hwb_list, list) {

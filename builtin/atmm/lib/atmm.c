@@ -9,6 +9,7 @@
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/mm.h>
+#include <linux/irqflags.h>
 #include <linux/uaccess.h>
 #include <linux/pgtable.h>
 #include <asm/pgtable.h>
@@ -32,7 +33,6 @@ static int atmm_soft_walk(struct mm_struct *mm, unsigned long va,
 	pud_t pudv;
 	pmd_t pmdv;
 	pte_t ptev;
-	unsigned long v;
 	unsigned long phys;
 
 	if (!mm || !mm->pgd)
@@ -40,35 +40,42 @@ static int atmm_soft_walk(struct mm_struct *mm, unsigned long va,
 
 	if (atmm_safe_read(&pgdv, (void *)pgd_offset(mm, va), sizeof(pgdv)))
 		return -EFAULT;
-	if (pgd_none(pgdv))
+	if (pgd_none(pgdv) || pgd_bad(pgdv))
 		return -ENOENT;
 
 	if (atmm_safe_read(&p4dv, (void *)p4d_offset(&pgdv, va), sizeof(p4dv)))
 		return -EFAULT;
-	if (p4d_none(p4dv))
+	if (p4d_none(p4dv) || p4d_bad(p4dv))
 		return -ENOENT;
 
 	if (atmm_safe_read(&pudv, (void *)pud_offset(&p4dv, va), sizeof(pudv)))
 		return -EFAULT;
-	if (pud_none(pudv))
+	if (!pud_present(pudv))
+		return -ENOENT;
+	if (pud_leaf(pudv)) {
+		phys = PFN_PHYS(pud_pfn(pudv)) | (va & ~PUD_MASK);
+		*pa = phys;
+		return 0;
+	}
+	if (pud_bad(pudv))
 		return -ENOENT;
 
 	if (atmm_safe_read(&pmdv, (void *)pmd_offset(&pudv, va), sizeof(pmdv)))
 		return -EFAULT;
-	if (pmd_none(pmdv))
+	if (!pmd_present(pmdv))
 		return -ENOENT;
 	if (pmd_leaf(pmdv)) {
-		v = pmd_val(pmdv);
-		phys = (v & PHYS_MASK & ~((1UL << 21) - 1)) |
-			(va & ((1UL << 21) - 1));
+		phys = PFN_PHYS(pmd_pfn(pmdv)) | (va & ~PMD_MASK);
 		*pa = phys;
 		return 0;
 	}
+	if (pmd_bad(pmdv))
+		return -ENOENT;
 
 	if (atmm_safe_read(&ptev,
 			   (void *)pte_offset_kernel(&pmdv, va), sizeof(ptev)))
 		return -EFAULT;
-	if (pte_none(ptev))
+	if (!pte_present(ptev))
 		return -ENOENT;
 
 	phys = page_to_phys(pte_page(ptev)) | (va & ~PAGE_MASK);
@@ -121,6 +128,7 @@ int atmm_translate_fault(pid_t pid, unsigned long va, unsigned long *pa,
 	u64 ttbr0;
 	u64 new_ttbr0;
 	u64 par;
+	unsigned long flags;
 	unsigned long out;
 	int ret;
 
@@ -146,9 +154,10 @@ int atmm_translate_fault(pid_t pid, unsigned long va, unsigned long *pa,
 		return -EINVAL;
 	}
 
-	preempt_disable();
+	local_irq_save(flags);
 	ttbr0 = read_sysreg_s(SYS_TTBR0_EL1);
-	new_ttbr0 = ((u64)ASID(mm) << 48) | virt_to_phys(mm->pgd) | 1;
+	new_ttbr0 = ((u64)ASID(mm) << 48) |
+		    phys_to_ttbr(virt_to_phys(mm->pgd)) | (ttbr0 & 1ULL);
 	dsb(ish);
 	asm volatile("msr ttbr0_el1, %0" : : "r"(new_ttbr0));
 	dsb(ish);
@@ -160,17 +169,19 @@ int atmm_translate_fault(pid_t pid, unsigned long va, unsigned long *pa,
 	asm volatile("msr ttbr0_el1, %0" : : "r"(ttbr0));
 	dsb(ish);
 	isb();
-	preempt_enable();
+	local_irq_restore(flags);
 
 	if (par & 1) {
 		if (fault)
 			*fault = atmm_decode_fst((par >> 1) & ATMM_PAR_FST_MASK);
+		mmap_read_lock(mm);
 		ret = atmm_soft_walk(mm, va, &out);
+		mmap_read_unlock(mm);
 		mmput(mm);
 		if (ret)
 			return ret;
 	} else {
-		out = ((par >> 12) & 0xFFFFFFFFFULL) << 12 | (va & 0xFFF);
+		out = (par & 0x000FFFFFFFFFF000ULL) | (va & 0xFFF);
 		mmput(mm);
 	}
 

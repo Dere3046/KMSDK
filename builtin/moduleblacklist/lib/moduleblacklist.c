@@ -70,8 +70,8 @@ int moduleblacklist_start(void)
 	unsigned long count = 0;
 	unsigned long i = 0;
 	unsigned long len;
+	char *names;
 	char *tok;
-	char *save;
 	char **merged;
 	int ret;
 
@@ -81,7 +81,7 @@ int moduleblacklist_start(void)
 		return -EINVAL;
 	if (copy_from_kernel_nofault(&old, mbl_native, sizeof(old)))
 		return -EFAULT;
-	while (old && old[count]) {
+	while (old) {
 		if (copy_from_kernel_nofault(&cur, &old[count], sizeof(cur)))
 			return -EFAULT;
 		if (!cur)
@@ -91,8 +91,10 @@ int moduleblacklist_start(void)
 		count++;
 	}
 
-	len = strlen(mbl_buf);
-	tok = mbl_buf;
+	names = kstrdup(mbl_buf, GFP_KERNEL);
+	if (!names)
+		return -ENOMEM;
+	tok = names;
 	while (tok && *tok && i < MBL_MAX) {
 		char *comma = strchr(tok, ',');
 
@@ -102,17 +104,21 @@ int moduleblacklist_start(void)
 			mbl_own[i++] = tok;
 		tok = comma ? comma + 1 : NULL;
 	}
-	(void)len;
-	if (!i)
-		return -EINVAL;
+	if (!i) {
+		ret = -EINVAL;
+		goto free_names;
+	}
 
 	merged = kzalloc(sizeof(char *) * (count + i + 1), GFP_KERNEL);
-	if (!merged)
-		return -ENOMEM;
+	if (!merged) {
+		ret = -ENOMEM;
+		goto free_names;
+	}
 	for (len = 0; len < count; len++) {
 		if (copy_from_kernel_nofault(&cur, &old[len], sizeof(cur))) {
 			kfree(merged);
-			return -EFAULT;
+			ret = -EFAULT;
+			goto free_names;
 		}
 		merged[len] = cur;
 	}
@@ -129,10 +135,14 @@ int moduleblacklist_start(void)
 	if (ret) {
 		kfree(merged);
 		mbl_merged = NULL;
-		return ret;
+		goto free_names;
 	}
 	mbl_on = true;
 	return 0;
+
+free_names:
+	kfree(names);
+	return ret;
 }
 
 void moduleblacklist_stop(void)
