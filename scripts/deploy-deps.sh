@@ -11,15 +11,54 @@ SDKDIR=$(cd "$(dirname "$0")/.." && pwd)
 MODDIR=$1
 REGLIST=$SDKDIR/libs.lst
 
+[ -n "$MODDIR" ] || { echo "usage: deploy-deps.sh <module dir>"; exit 1; }
 [ -f "$MODDIR/deps.lst" ] || { echo "no deps.lst in $MODDIR"; exit 1; }
+
+validate_dep() {
+	validate_name=$1
+	validate_dir=$2
+	validate_meta=$validate_dir/deps.mk
+
+	if [ ! -f "$validate_meta" ]; then
+		echo "lib $validate_name has no deps.mk, push it first" >&2
+		return 1
+	fi
+	validate_id=$(sed -n 's/[[:space:]]*$//;s/^[[:space:]]*DEPS_LIB_NAME[[:space:]]*:=[[:space:]]*//p' "$validate_meta")
+	if [ "$validate_id" != "$validate_name" ]; then
+		echo "id mismatch: declared $validate_name vs $validate_id" >&2
+		return 1
+	fi
+	return 0
+}
 
 deploy_one() {
 	name=$1
 	rev=$2
+	dest=$MODDIR/deps/$name
 
-	[ -d "$MODDIR/deps/$name" ] && return 0
+	if [ -L "$dest" ] || { [ -e "$dest" ] && [ ! -d "$dest" ]; }; then
+		echo "dependency destination is not a directory: $dest" >&2
+		exit 1
+	fi
+	if [ -d "$dest" ]; then
+		validate_dep "$name" "$dest" || exit 1
+		if [ -n "$rev" ]; then
+			if [ ! -e "$dest/.git" ]; then
+				echo "cannot verify rev $rev for non-git directory: $dest" >&2
+				exit 1
+			fi
+			cur=$(git -C "$dest" rev-parse HEAD 2>/dev/null || true)
+			want=$(git -C "$dest" rev-parse "${rev}^{commit}" 2>/dev/null || true)
+			if [ -z "$want" ] || [ "$cur" != "$want" ]; then
+				git -C "$dest" fetch origin >/dev/null 2>&1 || true
+				git -C "$dest" checkout "$rev" || exit 1
+				validate_dep "$name" "$dest" || exit 1
+			fi
+		fi
+		return 0
+	fi
 
-	line=$(awk -v n="$name" '$1==n {print $2" "$3; exit}' "$REGLIST")
+	line=$(awk -v n="$name" '!/^#/ && $1==n {print $2" "$3; exit}' "$REGLIST")
 	[ -z "$line" ] && { echo "unknown lib in registry: $name"; exit 1; }
 	url=${line% *}
 	reg_rev=${line#* }
@@ -31,23 +70,40 @@ deploy_one() {
 	fi
 
 	[ -z "$rev" ] && rev=$reg_rev
+	mkdir -p "$MODDIR/deps"
+	tmp=$MODDIR/deps/.${name}.tmp.$$
+	rm -rf "$tmp"
 	echo "fetch $name @ $rev"
-	git clone "$url" "$MODDIR/deps/$name"
-	git -C "$MODDIR/deps/$name" checkout "$rev"
-
-	meta="$MODDIR/deps/$name/deps.mk"
-	[ -f "$meta" ] || { echo "lib $name has no deps.mk, push it first"; exit 1; }
-	libid=$(sed -n 's/^DEPS_LIB_NAME := \(.*\)$/\1/p' "$meta")
-	[ "$libid" = "$name" ] || { echo "id mismatch: declared $name vs $libid"; exit 1; }
+	if ! git clone "$url" "$tmp"; then
+		rm -rf "$tmp"
+		exit 1
+	fi
+	if ! git -C "$tmp" checkout "$rev"; then
+		rm -rf "$tmp"
+		exit 1
+	fi
+	if ! validate_dep "$name" "$tmp"; then
+		rm -rf "$tmp"
+		exit 1
+	fi
+	if [ -e "$dest" ] || [ -L "$dest" ]; then
+		echo "dependency destination already exists: $dest" >&2
+		rm -rf "$tmp"
+		exit 1
+	fi
+	if ! mv "$tmp" "$dest"; then
+		rm -rf "$tmp"
+		exit 1
+	fi
 }
 
 enqueue() {
 	case " $seen " in
-	*" $1 "*) return 0 ;;
+	*" $1 "*) return 1 ;;
 	esac
 
-	seen="$seen $1"
-	queue="$queue $1"
+	seen="${seen:+$seen }$1"
+	queue="${queue:+$queue }$1"
 	return 0
 }
 
@@ -63,9 +119,10 @@ walk_one() {
 		return 0
 	fi
 
-	for dep in $(sed -n 's/^DEPS_LIB_DEPS := \(.*\)$/\1/p' "$meta"); do
-		deploy_one "$dep" ""
-		enqueue "$dep"
+	for dep in $(sed -n 's/^[[:space:]]*DEPS_LIB_DEPS[[:space:]]*:=[[:space:]]*//p' "$meta"); do
+		if enqueue "$dep"; then
+			deploy_one "$dep" ""
+		fi
 	done
 
 	return 0
@@ -74,11 +131,12 @@ walk_one() {
 queue=
 seen=
 
-while read -r name rev; do
+while read -r name rev _rest || [ -n "$name" ]; do
 	[ -z "$name" ] && continue
 	case $name in \#*) continue ;; esac
-	deploy_one "$name" "$rev"
-	enqueue "$name"
+	if enqueue "$name"; then
+		deploy_one "$name" "$rev"
+	fi
 done < "$MODDIR/deps.lst"
 
 while [ -n "$queue" ]; do

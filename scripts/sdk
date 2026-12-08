@@ -6,15 +6,29 @@ set -e
 SDKDIR=$(cd "$(dirname "$0")/.." && pwd)
 REGLIST=$SDKDIR/libs.lst
 
-cmd=$1
-shift || true
+cmd=${1:-}
+if [ "$#" -gt 0 ]; then
+	shift
+fi
+
+valid_name() {
+	case $1 in
+	""|.|..|*[!A-Za-z0-9_.-]*) return 1 ;;
+	esac
+	return 0
+}
 
 reg_rev() {
-	awk -v n="$1" '$1==n {print $3; exit}' "$REGLIST"
+	awk -v n="$1" 'NF && $1 !~ /^#/ && $1==n {print $3; exit}' "$REGLIST"
 }
 
 reg_url() {
-	awk -v n="$1" '$1==n {print $2; exit}' "$REGLIST"
+	awk -v n="$1" 'NF && $1 !~ /^#/ && $1==n {print $2; exit}' "$REGLIST"
+}
+
+has_dep() {
+	[ -f deps.lst ] &&
+		awk -v n="$1" '$1==n {found=1; exit} END {exit !found}' deps.lst
 }
 
 head_rev() {
@@ -23,26 +37,41 @@ head_rev() {
 
 case $cmd in
 ls)
-	awk '!/^#/ {d=$4; for(i=5;i<=NF;i++) d=d" "$i; printf "%-14s %s\n", $1, d}' "$REGLIST"
+	awk 'NF && $1 !~ /^#/ {d=$4; for(i=5;i<=NF;i++) d=d" "$i; printf "%-14s %s\n", $1, d}' "$REGLIST"
 	;;
 add)
 	name=$1
 	rev=$2
 	[ -n "$name" ] || { echo "usage: sdk add <name> [rev]"; exit 1; }
+	valid_name "$name" || { echo "invalid lib name: $name"; exit 1; }
+	url=$(reg_url "$name")
+	[ -n "$url" ] || { echo "unknown lib: $name"; exit 1; }
 	[ -z "$rev" ] && rev=$(reg_rev "$name")
 	[ -z "$rev" ] && { echo "unknown lib: $name"; exit 1; }
-	if grep -q "^$name " deps.lst; then
+	if has_dep "$name"; then
 		echo "already in deps.lst"
 	else
-		echo "$name $rev" >> deps.lst
+		tmp=deps.lst.$$
+		trap 'rm -f "$tmp"' 0
+		if [ -f deps.lst ]; then
+			awk '{print}' deps.lst > "$tmp"
+		else
+			: > "$tmp"
+		fi
+		printf '%s %s\n' "$name" "$rev" >> "$tmp"
+		mv "$tmp" deps.lst
 		echo "added $name $rev"
 	fi
 	;;
 remove)
 	name=$1
 	[ -n "$name" ] || { echo "usage: sdk remove <name>"; exit 1; }
-	if grep -q "^$name " deps.lst; then
-		sed -i "/^$name /d" deps.lst
+	valid_name "$name" || { echo "invalid lib name: $name"; exit 1; }
+	if has_dep "$name"; then
+		tmp=deps.lst.$$
+		trap 'rm -f "$tmp"' 0
+		awk -v n="$name" '$1!=n' deps.lst > "$tmp"
+		mv "$tmp" deps.lst
 		echo "removed $name from deps.lst"
 	else
 		echo "not in deps.lst"
@@ -56,17 +85,22 @@ update)
 	name=$1
 	rev=$2
 	[ -n "$name" ] || { echo "usage: sdk update <name> [rev|latest]"; exit 1; }
+	valid_name "$name" || { echo "invalid lib name: $name"; exit 1; }
+	url=$(reg_url "$name")
+	[ -n "$url" ] || { echo "unknown lib: $name"; exit 1; }
 	if [ "$rev" = "latest" ]; then
-		url=$(reg_url "$name")
-		[ -z "$url" ] && { echo "unknown lib: $name"; exit 1; }
+		[ "$url" != "builtin" ] || { echo "builtin lib has no latest rev: $name"; exit 1; }
 		rev=$(head_rev "$url")
 		[ -z "$rev" ] && { echo "cannot resolve latest for $name"; exit 1; }
 	elif [ -z "$rev" ]; then
 		rev=$(reg_rev "$name")
 	fi
 	[ -z "$rev" ] && { echo "unknown lib: $name"; exit 1; }
-	if grep -q "^$name " deps.lst; then
-		sed -i "s/^$name .*/$name $rev/" deps.lst
+	if has_dep "$name"; then
+		tmp=deps.lst.$$
+		trap 'rm -f "$tmp"' 0
+		awk -v n="$name" -v r="$rev" '$1==n {$0=n" "r} {print}' deps.lst > "$tmp"
+		mv "$tmp" deps.lst
 		echo "updated $name -> $rev"
 	else
 		echo "not in deps.lst, use sdk add"
@@ -75,7 +109,7 @@ update)
 audit)
 	find_owner() {
 		h=$1
-		for f in deps/*/deps.mk; do
+		for f in deps/*/deps.mk "$SDKDIR"/builtin/*/deps.mk; do
 			[ -f "$f" ] || continue
 			id=$(sed -n 's/^DEPS_LIB_NAME := \(.*\)$/\1/p' "$f")
 			[ -z "$id" ] && continue
@@ -89,27 +123,64 @@ audit)
 		done
 		return 1
 	}
-	if ! ls deps/*/deps.mk >/dev/null 2>&1; then
-		echo "run sdk install first, no vendored deps yet"
+	has_local_header() {
+		h=$1
+		[ -f "src/$h" ] || [ -f "lib/$h" ] && return 0
+		for d in src lib; do
+			[ -d "$d" ] || continue
+			found=$(find "$d" -type f -path "*/$h" -print 2>/dev/null | head -n 1)
+			[ -n "$found" ] && return 0
+		done
+		return 1
+	}
+	[ -f deps.lst ] || { echo "no deps.lst, run sdk add first"; exit 1; }
+	refs_tmp=.sdk-audit-refs.$$
+	: > "$refs_tmp"
+	trap 'rm -f "$refs_tmp"' 0
+	for dir in src lib; do
+		[ -d "$dir" ] || continue
+		if ! find "$dir" -type f -exec awk '
+			/^[[:space:]]*#[[:space:]]*include[[:space:]]*"[^"]+\.h"/ {
+				header=$0
+				sub(/^[[:space:]]*#[[:space:]]*include[[:space:]]*"/, "", header)
+				sub(/".*$/, "", header)
+				print header
+			}
+		' {} + >> "$refs_tmp"; then
+			echo "failed to scan $dir" >&2
+			exit 1
+		fi
+	done
+	if ! refs=$(sort -u "$refs_tmp"); then
+		echo "failed to sort header references" >&2
 		exit 1
 	fi
-	refs=$(grep -rhoE '#include "[^"]+\.h"' src lib 2>/dev/null \
-		| sed 's/#include "//;s/"//' | sort -u)
+	rm -f "$refs_tmp"
+	trap - 0
 	missing=0
 	for h in $refs; do
-		lib=$(find_owner "$h") || continue
-		if ! grep -q "^$lib " deps.lst; then
-			echo "referenced but missing: $lib (sdk add $lib)"
+		if lib=$(find_owner "$h"); then
+			if ! has_dep "$lib"; then
+				echo "referenced but missing: $lib (sdk add $lib)"
+				missing=1
+			fi
+		elif ! has_local_header "$h"; then
+			echo "unresolved header: $h (run sdk install)"
 			missing=1
 		fi
 	done
-	[ "$missing" = 0 ] && echo "no missing deps"
+	if [ "$missing" != 0 ]; then
+		exit 1
+	fi
+	echo "no missing deps"
 	;;
 latest)
 	name=$1
 	[ -n "$name" ] || { echo "usage: sdk latest <name>"; exit 1; }
+	valid_name "$name" || { echo "invalid lib name: $name"; exit 1; }
 	url=$(reg_url "$name")
 	[ -z "$url" ] && { echo "unknown lib: $name"; exit 1; }
+	[ "$url" != "builtin" ] || { echo "builtin lib has no latest rev: $name"; exit 1; }
 	rev=$(head_rev "$url")
 	[ -z "$rev" ] && { echo "cannot resolve latest for $name"; exit 1; }
 	echo "$rev"
