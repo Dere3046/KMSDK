@@ -24,9 +24,10 @@
 #include "hk_kretprobe.h"
 #include "hwbreakpoint.h"
 
-#define HWB_REGSET_GET 0x4204
-#define NT_ARM_HW_BREAK 0x402
-#define NT_ARM_HW_WATCH 0x403
+#define HWB_REGSET_GET		0x4204
+#define NT_ARM_HW_BREAK		0x402
+#define NT_ARM_HW_WATCH		0x403
+#define HWB_MAX_DBG_REGS	16
 
 struct hwbp_node {
 	struct hwbp pub;
@@ -89,8 +90,9 @@ static void hwb_disable_work(struct work_struct *work)
 	ev = node->pub.ev;
 	spin_unlock_irqrestore(&hwb_lock, flags);
 
-	if (!hwb_modify_bp)
+	if (!hwb_modify_bp) {
 		return;
+	}
 	attr = ev->attr;
 	attr.disabled = 1;
 	hwb_mod(ev, &attr);
@@ -102,18 +104,21 @@ static void hwb_handler(struct perf_event *ev, struct perf_sample_data *data,
 	struct hwbp_node *node = ev->overflow_handler_context;
 	unsigned long flags;
 
-	if (!node)
+	if (!node) {
 		return;
+	}
 
 	spin_lock_irqsave(&hwb_lock, flags);
-	if (READ_ONCE(node->removing))
+	if (READ_ONCE(node->removing)) {
 		goto out;
+	}
 	if (node->pub.hook_pc) {
 		regs->pc = node->pub.hook_pc;
 	} else if (!ev->attr.disabled) {
 		/* the callback can run before hwb_reg returns */
-		if (!node->pub.ev)
+		if (!node->pub.ev) {
 			node->pub.ev = ev;
+		}
 		schedule_work(&node->disable_work);
 	}
 out:
@@ -125,18 +130,21 @@ int hwbp_init(void)
 	unsigned long addr;
 
 	addr = hk_resolve("register_user_hw_breakpoint");
-	if (!addr)
+	if (!addr) {
 		goto fail;
+	}
 	hwb_register_bp = (void *)addr;
 
 	addr = hk_resolve("unregister_hw_breakpoint");
-	if (!addr)
+	if (!addr) {
 		goto fail;
+	}
 	hwb_unregister_bp = (void *)addr;
 
 	addr = hk_resolve("modify_user_hw_breakpoint");
-	if (!addr)
+	if (!addr) {
 		goto fail;
+	}
 	hwb_modify_bp = (int (*)(struct perf_event *,
 				 struct perf_event_attr *))addr;
 	return 0;
@@ -162,8 +170,9 @@ void hwbp_exit(void)
 		list_del(&node->pub.list);
 		spin_unlock_irqrestore(&hwb_lock, flags);
 		cancel_work_sync(&node->disable_work);
-		if (hwb_unregister_bp)
+		if (hwb_unregister_bp) {
 			hwb_unreg(node->pub.ev);
+		}
 		cancel_work_sync(&node->disable_work);
 		kfree(node);
 		spin_lock_irqsave(&hwb_lock, flags);
@@ -185,16 +194,19 @@ int hwbp_add(pid_t pid, unsigned long addr, int type, int len,
 	unsigned long flags;
 	int ret;
 
-	if (!out || !hwb_register_bp)
+	if (!out || !hwb_register_bp) {
 		return -EINVAL;
+	}
 
 	pid_struct = find_get_pid(pid);
-	if (!pid_struct)
+	if (!pid_struct) {
 		return -ESRCH;
+	}
 	task = get_pid_task(pid_struct, PIDTYPE_PID);
 	put_pid(pid_struct);
-	if (!task)
+	if (!task) {
 		return -ESRCH;
+	}
 
 	node = kzalloc(sizeof(*node), GFP_KERNEL);
 	if (!node) {
@@ -221,8 +233,9 @@ int hwbp_add(pid_t pid, unsigned long addr, int type, int len,
 	}
 
 	spin_lock_irqsave(&hwb_lock, flags);
-	if (!node->pub.ev)
+	if (!node->pub.ev) {
 		node->pub.ev = ev;
+	}
 	list_add_tail(&node->pub.list, &hwb_list);
 	spin_unlock_irqrestore(&hwb_lock, flags);
 
@@ -235,8 +248,9 @@ int hwbp_del(struct hwbp *bp)
 	struct hwbp_node *node;
 	unsigned long flags;
 
-	if (!bp)
+	if (!bp) {
 		return -EINVAL;
+	}
 	node = container_of(bp, struct hwbp_node, pub);
 
 	spin_lock_irqsave(&hwb_lock, flags);
@@ -244,8 +258,9 @@ int hwbp_del(struct hwbp *bp)
 	list_del(&node->pub.list);
 	spin_unlock_irqrestore(&hwb_lock, flags);
 	cancel_work_sync(&node->disable_work);
-	if (hwb_unregister_bp)
+	if (hwb_unregister_bp) {
 		hwb_unreg(node->pub.ev);
+	}
 	cancel_work_sync(&node->disable_work);
 	kfree(node);
 	return 0;
@@ -255,8 +270,9 @@ int hwbp_pause(struct hwbp *bp)
 {
 	struct perf_event_attr attr;
 
-	if (!bp || !hwb_modify_bp)
+	if (!bp || !hwb_modify_bp) {
 		return -EINVAL;
+	}
 	attr = bp->ev->attr;
 	attr.disabled = 1;
 	return hwb_mod(bp->ev, &attr);
@@ -266,8 +282,9 @@ int hwbp_resume(struct hwbp *bp)
 {
 	struct perf_event_attr attr;
 
-	if (!bp || !hwb_modify_bp)
+	if (!bp || !hwb_modify_bp) {
 		return -EINVAL;
+	}
 	attr = bp->ev->attr;
 	attr.disabled = 0;
 	return hwb_mod(bp->ev, &attr);
@@ -275,8 +292,9 @@ int hwbp_resume(struct hwbp *bp)
 
 int hwbp_set_pc(struct hwbp *bp, unsigned long target)
 {
-	if (!bp)
+	if (!bp) {
 		return -EINVAL;
+	}
 	bp->hook_pc = target;
 	return 0;
 }
@@ -290,13 +308,16 @@ static int hwb_ptrace_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 
 	memset(ctx, 0, sizeof(*ctx));
 	if (request != HWB_REGSET_GET ||
-	    (regset != NT_ARM_HW_BREAK && regset != NT_ARM_HW_WATCH))
+	    (regset != NT_ARM_HW_BREAK && regset != NT_ARM_HW_WATCH)) {
 		return 0;
-	if (!iov_ptr)
+	}
+	if (!iov_ptr) {
 		return 0;
+	}
 	if (copy_from_user(&ctx->iov, (struct iovec __user *)iov_ptr,
-			   sizeof(ctx->iov)))
+			   sizeof(ctx->iov))) {
 		return 0;
+	}
 	return 0;
 }
 
@@ -309,24 +330,30 @@ static int hwb_ptrace_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	size_t sz;
 	int i;
 
-	if ((long)regs->regs[0] < 0)
+	if ((long)regs->regs[0] < 0) {
 		return 0;
-	if (!ctx->iov.iov_base || !ctx->iov.iov_len)
+	}
+	if (!ctx->iov.iov_base || !ctx->iov.iov_len) {
 		return 0;
+	}
 
 	sz = min_t(size_t, ctx->iov.iov_len, sizeof(state));
-	if (!access_ok((void __user *)ctx->iov.iov_base, sz))
+	if (!access_ok((void __user *)ctx->iov.iov_base, sz)) {
 		return 0;
+	}
 	memset(&state, 0, sizeof(state));
-	if (copy_from_user(&state, (void __user *)ctx->iov.iov_base, sz))
+	if (copy_from_user(&state, (void __user *)ctx->iov.iov_base, sz)) {
 		return 0;
+	}
 
 	spin_lock_irqsave(&hwb_lock, flags);
-	for (i = 0; i < 16; i++) {
-		if (offsetof(struct user_hwdebug_state, dbg_regs[i + 1]) > sz)
+	for (i = 0; i < HWB_MAX_DBG_REGS; i++) {
+		if (offsetof(struct user_hwdebug_state, dbg_regs[i + 1]) > sz) {
 			break;
-		if (!state.dbg_regs[i].addr)
+		}
+		if (!state.dbg_regs[i].addr) {
 			continue;
+		}
 		list_for_each_entry(bp, &hwb_list, list) {
 			if (bp->addr == state.dbg_regs[i].addr) {
 				state.dbg_regs[i].addr = 0;
@@ -337,27 +364,31 @@ static int hwb_ptrace_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	}
 	spin_unlock_irqrestore(&hwb_lock, flags);
 
-	if (copy_to_user((void __user *)ctx->iov.iov_base, &state, sz))
+	if (copy_to_user((void __user *)ctx->iov.iov_base, &state, sz)) {
 		return -EFAULT;
+	}
 	return 0;
 }
 
 int hwbp_anti_start(void)
 {
-	if (hwb_anti_on)
+	if (hwb_anti_on) {
 		return -EINVAL;
+	}
 	if (hk_kretprobe_install_ex(&hwb_krp, "arch_ptrace",
 				    hwb_ptrace_entry, hwb_ptrace_ret,
-				    sizeof(struct hwb_ptrace_ctx)))
+				    sizeof(struct hwb_ptrace_ctx))) {
 		return -EIO;
+	}
 	hwb_anti_on = true;
 	return 0;
 }
 
 void hwbp_anti_stop(void)
 {
-	if (!hwb_anti_on)
+	if (!hwb_anti_on) {
 		return;
+	}
 	hk_kretprobe_remove(&hwb_krp);
 	hwb_anti_on = false;
 }

@@ -19,8 +19,10 @@
 #include "hk_kretprobe.h"
 #include "hidedir.h"
 
-#define HD_MAX 16
-#define HD_NAME_MAX 256
+#define HD_MAX		16
+#define HD_NAME_MAX	256
+#define HD_DRAIN_STEPS	200
+#define HD_DRAIN_MS	5
 
 struct hd_ctx_entry {
 	struct dir_context *ctx;
@@ -64,15 +66,19 @@ static bool hd_filldir(struct dir_context *ctx, const char *name, int namelen,
 	spin_unlock_irqrestore(&hd_lock, flags);
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
-	if (hidden)
+	if (hidden) {
 		return 0;
-	if (!orig_actor)
+	}
+	if (!orig_actor) {
 		return -EINVAL;
+	}
 #else
-	if (hidden)
+	if (hidden) {
 		return true;
-	if (!orig_actor)
+	}
+	if (!orig_actor) {
 		return false;
+	}
 #endif
 	return orig_actor(ctx, name, namelen, offset, ino, d_type);
 }
@@ -85,19 +91,22 @@ static int hd_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 	unsigned long flags;
 	void *prev;
 
-	if (!READ_ONCE(hd_active))
+	if (!READ_ONCE(hd_active)) {
 		return 1;
+	}
 	if (!ctx || !ctx->actor || ctx->actor == hd_filldir ||
-	    ((unsigned long)ctx->actor & 3UL))
+	    ((unsigned long)ctx->actor & 3UL)) {
 		return 1;
+	}
 
 	orig_actor = ctx->actor;
 	xa_lock_irqsave(&hd_actors, flags);
 	prev = __xa_store(&hd_actors, (unsigned long)ctx,
 			  (void *)orig_actor, GFP_ATOMIC);
 	xa_unlock_irqrestore(&hd_actors, flags);
-	if (xa_is_err(prev))
+	if (xa_is_err(prev)) {
 		return 1;
+	}
 
 	e->ctx = ctx;
 	e->orig_actor = orig_actor;
@@ -128,8 +137,9 @@ int hidedir_init(void)
 void hidedir_exit(void)
 {
 	hidedir_stop();
-	if (atomic_read(&hd_inflight) == 0)
+	if (atomic_read(&hd_inflight) == 0) {
 		xa_destroy(&hd_actors);
+	}
 }
 
 int hidedir_add(const char *name)
@@ -138,15 +148,18 @@ int hidedir_add(const char *name)
 	int ret = 0;
 	int i;
 
-	if (!name || !*name)
+	if (!name || !*name) {
 		return -EINVAL;
-	if (strlen(name) >= HD_NAME_MAX)
+	}
+	if (strlen(name) >= HD_NAME_MAX) {
 		return -E2BIG;
+	}
 
 	spin_lock_irqsave(&hd_lock, flags);
 	for (i = 0; i < hd_count; i++) {
-		if (!strcmp(hd_names[i], name))
+		if (!strcmp(hd_names[i], name)) {
 			goto out;
+		}
 	}
 	if (hd_count >= HD_MAX) {
 		ret = -ENOSPC;
@@ -165,8 +178,9 @@ int hidedir_remove(const char *name)
 	int ret = -ENOENT;
 	int i;
 
-	if (!name || !*name)
+	if (!name || !*name) {
 		return -EINVAL;
+	}
 
 	spin_lock_irqsave(&hd_lock, flags);
 	for (i = 0; i < hd_count; i++) {
@@ -198,8 +212,9 @@ int hidedir_start(void)
 	WRITE_ONCE(hd_active, true);
 	ret = hk_kretprobe_install_ex(&hd_krp, "proc_root_readdir", hd_entry,
 				     hd_ret, sizeof(struct hd_ctx_entry));
-	if (ret)
+	if (ret) {
 		WRITE_ONCE(hd_active, false);
+	}
 	return ret;
 }
 
@@ -208,7 +223,8 @@ void hidedir_stop(void)
 	int i;
 
 	WRITE_ONCE(hd_active, false);
-	for (i = 0; i < 200 && atomic_read(&hd_inflight) > 0; i++)
-		msleep(5);
+	for (i = 0; i < HD_DRAIN_STEPS && atomic_read(&hd_inflight) > 0; i++) {
+		msleep(HD_DRAIN_MS);
+	}
 	hk_kretprobe_remove(&hd_krp);
 }

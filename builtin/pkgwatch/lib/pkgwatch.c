@@ -166,8 +166,9 @@ static void pw_seen_add(const char *path)
 	struct pw_seen *s;
 
 	s = kzalloc(sizeof(*s), GFP_KERNEL);
-	if (!s)
+	if (!s) {
 		return;
+	}
 	s->hash = pw_hash(path);
 	s->exists = true;
 	list_add_tail(&s->list, &pw_seen);
@@ -177,8 +178,9 @@ static void pw_seen_begin(void)
 {
 	struct pw_seen *s;
 
-	list_for_each_entry(s, &pw_seen, list)
+	list_for_each_entry(s, &pw_seen, list) {
 		s->exists = false;
+	}
 }
 
 static void pw_seen_sweep(void)
@@ -218,8 +220,9 @@ static bool pw_uid_have(u32 uid)
 	struct pw_uid *u;
 
 	list_for_each_entry(u, &pw_uids, list) {
-		if (u->uid == uid)
+		if (u->uid == uid) {
 			return true;
+		}
 	}
 	return false;
 }
@@ -249,16 +252,19 @@ static int pw_pkg_from_path(const char *apk_path, char *out, size_t out_len)
 	size_t len, pkg_len;
 	int i;
 
-	if (!apk_path || !out || !out_len)
+	if (!apk_path || !out || !out_len) {
 		return -EINVAL;
+	}
 
 	len = strlen(apk_path);
-	if (!len || len > INT_MAX)
+	if (!len || len > INT_MAX) {
 		return -EINVAL;
+	}
 
 	for (i = (int)len - 1; i >= 0; i--) {
-		if (apk_path[i] != '/')
+		if (apk_path[i] != '/') {
 			continue;
+		}
 		if (!last_slash) {
 			last_slash = &apk_path[i];
 			continue;
@@ -266,18 +272,22 @@ static int pw_pkg_from_path(const char *apk_path, char *out, size_t out_len)
 		second_last_slash = &apk_path[i];
 		break;
 	}
-	if (!last_slash || !second_last_slash)
+	if (!last_slash || !second_last_slash) {
 		return -EINVAL;
+	}
 
 	hyphen = strchr(second_last_slash, '-');
-	if (!hyphen || hyphen > last_slash)
+	if (!hyphen || hyphen > last_slash) {
 		return -EINVAL;
+	}
 
 	pkg_len = (size_t)(hyphen - second_last_slash - 1);
-	if (!pkg_len)
+	if (!pkg_len) {
 		return -EINVAL;
-	if (pkg_len + 1 > out_len)
+	}
+	if (pkg_len + 1 > out_len) {
 		return -E2BIG;
+	}
 
 	memcpy(out, second_last_slash + 1, pkg_len);
 	out[pkg_len] = '\0';
@@ -290,8 +300,9 @@ static int pw_uid_of_apk(const char *apk_path, u32 *uid)
 	int ret;
 
 	ret = pw_pkg_from_path(apk_path, pkg, sizeof(pkg));
-	if (ret)
+	if (ret) {
 		return ret;
+	}
 	mutex_lock(&pw_uids_lock);
 	ret = pw_uid_lookup(pkg, uid);
 	mutex_unlock(&pw_uids_lock);
@@ -306,28 +317,34 @@ static PW_FILLDIR_RET pw_actor(struct dir_context *ctx, const char *name,
 	struct pw_walk *w = dc->walk;
 	char path[PW_PATH_MAX];
 
-	if (w->found)
+	if (w->found) {
 		return PW_FILLDIR_STOP;
+	}
 
 	if ((namelen == 1 && name[0] == '.') ||
-	    (namelen == 2 && name[0] == '.' && name[1] == '.'))
+	    (namelen == 2 && name[0] == '.' && name[1] == '.')) {
 		return PW_FILLDIR_GO;
+	}
 
 	if (namelen <= 0 ||
 	    snprintf(path, PW_PATH_MAX, "%s/%.*s", dc->dir, namelen,
-		     name) >= PW_PATH_MAX)
+		     name) >= PW_PATH_MAX) {
 		return PW_FILLDIR_GO;
+	}
 
 	if (d_type == DT_DIR) {
 		struct pw_path *p;
 
-		if (dc->depth <= 0)
+		if (dc->depth <= 0) {
 			return PW_FILLDIR_GO;
-		if (namelen >= 4 && !strncmp(name, "vmdl", 4))
+		}
+		if (namelen >= 4 && !strncmp(name, "vmdl", 4)) {
 			return PW_FILLDIR_GO;
+		}
 		p = kzalloc(sizeof(*p), GFP_KERNEL);
-		if (!p)
+		if (!p) {
 			return PW_FILLDIR_GO;
+		}
 		strscpy(p->dir, path, PW_PATH_MAX);
 		p->depth = dc->depth - 1;
 		list_add_tail(&p->list, &w->dirs);
@@ -335,10 +352,12 @@ static PW_FILLDIR_RET pw_actor(struct dir_context *ctx, const char *name,
 	}
 
 	if (namelen != PW_APK_NAME_LEN ||
-	    strncmp(name, PW_APK_NAME, PW_APK_NAME_LEN))
+	    strncmp(name, PW_APK_NAME, PW_APK_NAME_LEN)) {
 		return PW_FILLDIR_GO;
-	if (pw_seen_hit(path))
+	}
+	if (pw_seen_hit(path)) {
 		return PW_FILLDIR_GO;
+	}
 	if (!pw_cfg.is_manager(path, pw_cfg.priv)) {
 		pw_seen_add(path);
 		return PW_FILLDIR_GO;
@@ -356,11 +375,13 @@ static bool pw_dir_ok(struct kfile_handle *h, struct pw_walk *w)
 	struct file *fp = kfile_filp(h);
 	unsigned long magic;
 
-	if (!fp)
+	if (!fp) {
 		return false;
+	}
 	magic = file_inode(fp)->i_sb->s_magic;
-	if (!magic)
+	if (!magic) {
 		return false;
+	}
 	if (!w->magic) {
 		w->magic = magic;
 		return true;
@@ -375,8 +396,9 @@ static __nocfi int pw_scan(struct pw_walk *w)
 	memset(w, 0, sizeof(*w));
 	INIT_LIST_HEAD(&w->dirs);
 
-	if (strlen(pw_app_dir) >= PW_PATH_MAX)
+	if (strlen(pw_app_dir) >= PW_PATH_MAX) {
 		return -E2BIG;
+	}
 
 	pw_seen_begin();
 	strscpy(first.dir, pw_app_dir, PW_PATH_MAX);
@@ -406,8 +428,9 @@ static __nocfi int pw_scan(struct pw_walk *w)
 		}
 
 		list_del(&p->list);
-		if (p != &first)
+		if (p != &first) {
 			kfree(p);
+		}
 	}
 
 	pw_seen_sweep();
@@ -425,13 +448,16 @@ static int pw_uids_parse(char *buf, struct list_head *out)
 		char *uid = strsep(&tmp, " ");
 		u32 v;
 
-		if (!pkg || !*pkg || !uid || !*uid)
+		if (!pkg || !*pkg || !uid || !*uid) {
 			continue;
-		if (kstrtou32(uid, 10, &v))
+		}
+		if (kstrtou32(uid, 10, &v)) {
 			continue;
+		}
 		u = kzalloc(sizeof(*u), GFP_KERNEL);
-		if (!u)
+		if (!u) {
 			return -ENOMEM;
+		}
 		u->uid = v;
 		strscpy(u->pkg, pkg, PW_PKG_MAX);
 		list_add_tail(&u->list, out);
@@ -448,8 +474,9 @@ static int pw_uids_load(struct list_head *out)
 	int ret;
 
 	h = kfile_open(pw_list_path, true);
-	if (IS_ERR(h))
+	if (IS_ERR(h)) {
 		return PTR_ERR(h);
+	}
 
 	size = kfile_size(h);
 	if (size <= 0) {
@@ -513,18 +540,22 @@ int pkgwatch_refresh(void)
 	pw_uids_free(&pw_uids);
 	list_splice_tail_init(&loaded, &pw_uids);
 
-	if (pw_manager_valid && !pw_uid_have(pw_manager_appid))
+	if (pw_manager_valid && !pw_uid_have(pw_manager_appid)) {
 		pw_manager_valid = false;
+	}
 	mutex_unlock(&pw_uids_lock);
 
-	if (pw_manager_valid)
+	if (pw_manager_valid) {
 		goto out;
+	}
 
 	ret = pw_scan(&walk);
-	if (ret || !walk.found)
+	if (ret || !walk.found) {
 		goto out;
-	if (pw_uid_of_apk(walk.apk, &uid))
+	}
+	if (pw_uid_of_apk(walk.apk, &uid)) {
 		goto out;
+	}
 
 	pw_manager_appid = uid;
 	pw_manager_valid = true;
@@ -532,13 +563,15 @@ int pkgwatch_refresh(void)
 	on_manager_priv = pw_cfg.priv;
 	manager_uid = uid;
 out:
-	if (on_manager)
+	if (on_manager) {
 		atomic_inc(&pw_cb_active);
+	}
 	mutex_unlock(&pw_refresh_lock);
 	if (on_manager) {
 		on_manager(manager_uid, walk.apk, on_manager_priv);
-		if (atomic_dec_and_test(&pw_cb_active))
+		if (atomic_dec_and_test(&pw_cb_active)) {
 			wake_up_all(&pw_cb_wait);
+		}
 	}
 	return ret;
 }
@@ -548,8 +581,9 @@ int pkgwatch_uid_of(const char *pkg, uid_t *uid)
 	u32 v;
 	int ret;
 
-	if (!pkg || !uid)
+	if (!pkg || !uid) {
 		return -EINVAL;
+	}
 
 	mutex_lock(&pw_uids_lock);
 	if (!pw_inited) {
@@ -558,8 +592,9 @@ int pkgwatch_uid_of(const char *pkg, uid_t *uid)
 	}
 
 	ret = pw_uid_lookup(pkg, &v);
-	if (!ret)
+	if (!ret) {
 		*uid = v;
+	}
 out:
 	mutex_unlock(&pw_uids_lock);
 	return ret;
@@ -596,10 +631,12 @@ int pkgwatch_prune(bool (*keep)(uid_t uid, const char *pkg, void *arg),
 	atomic_inc(&pw_cb_active);
 	mutex_unlock(&pw_uids_lock);
 
-	list_for_each_entry(entry, &snapshot, list)
+	list_for_each_entry(entry, &snapshot, list) {
 		entry->keep = keep(entry->uid, entry->pkg, arg);
-	if (atomic_dec_and_test(&pw_cb_active))
+	}
+	if (atomic_dec_and_test(&pw_cb_active)) {
 		wake_up_all(&pw_cb_wait);
+	}
 
 	mutex_lock(&pw_uids_lock);
 	if (!pw_inited) {
@@ -609,8 +646,9 @@ int pkgwatch_prune(bool (*keep)(uid_t uid, const char *pkg, void *arg),
 	list_for_each_entry_safe(u, n, &pw_uids, list) {
 		list_for_each_entry(entry, &snapshot, list) {
 			if (entry->matched || entry->uid != u->uid ||
-			    strcmp(entry->pkg, u->pkg))
+			    strcmp(entry->pkg, u->pkg)) {
 				continue;
+			}
 			entry->matched = true;
 			if (!entry->keep) {
 				list_del(&u->list);
@@ -636,13 +674,16 @@ static int pw_handle_inode_event(struct fsnotify_mark *mark, u32 mask,
 				 struct inode *inode, struct inode *dir,
 				 const struct qstr *file_name, u32 cookie)
 {
-	if (!file_name)
+	if (!file_name) {
 		return 0;
-	if (mask & FS_ISDIR)
+	}
+	if (mask & FS_ISDIR) {
 		return 0;
+	}
 	if (file_name->len == PW_LIST_NAME_LEN &&
-	    !memcmp(file_name->name, PW_LIST_NAME, PW_LIST_NAME_LEN))
+	    !memcmp(file_name->name, PW_LIST_NAME, PW_LIST_NAME_LEN)) {
 		pkgwatch_refresh();
+	}
 	return 0;
 }
 
@@ -706,8 +747,9 @@ static __nocfi unsigned long pw_resolve(const char *name)
 	unsigned long addr;
 
 	addr = pw_cfg.resolve(name);
-	if (!addr)
+	if (!addr) {
 		pr_info("[pkgwatch] cannot resolve %s\n", name);
+	}
 	return addr;
 }
 
@@ -749,18 +791,21 @@ static int pw_watch_dir(void)
 	int ret;
 
 	slash = strrchr(pw_list_path, '/');
-	if (!slash || slash == pw_list_path)
+	if (!slash || slash == pw_list_path) {
 		return -EINVAL;
+	}
 
 	len = (size_t)(slash - pw_list_path);
-	if (len >= PW_PATH_MAX)
+	if (len >= PW_PATH_MAX) {
 		return -E2BIG;
+	}
 	memcpy(dir, pw_list_path, len);
 	dir[len] = '\0';
 
 	ret = kern_path(dir, LOOKUP_FOLLOW, &pw_watch_path);
-	if (ret)
+	if (ret) {
 		return ret;
+	}
 
 	pw_watch_inode = d_inode(pw_watch_path.dentry);
 	ihold(pw_watch_inode);
@@ -793,10 +838,12 @@ int pkgwatch_watch_start(void)
 {
 	int ret;
 
-	if (!pw_inited)
+	if (!pw_inited) {
 		return -ENODATA;
-	if (pw_group)
+	}
+	if (pw_group) {
 		return 0;
+	}
 
 	pw_group = pw_group_alloc();
 	if (IS_ERR(pw_group)) {
@@ -840,16 +887,20 @@ int pkgwatch_init(const struct pkgwatch_cfg *cfg)
 	int ret;
 
 	if (!cfg || !cfg->resolve || !cfg->packages_list || !cfg->app_dir ||
-	    !cfg->is_manager)
+	    !cfg->is_manager) {
 		return -EINVAL;
-	if (cfg->max_depth < 0)
+	}
+	if (cfg->max_depth < 0) {
 		return -EINVAL;
-	if (pw_inited)
+	}
+	if (pw_inited) {
 		return -EALREADY;
+	}
 
 	pw_list_path = kstrdup(cfg->packages_list, GFP_KERNEL);
-	if (!pw_list_path)
+	if (!pw_list_path) {
 		return -ENOMEM;
+	}
 
 	pw_app_dir = kstrdup(cfg->app_dir, GFP_KERNEL);
 	if (!pw_app_dir) {

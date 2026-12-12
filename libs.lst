@@ -1,10 +1,10 @@
 # <name> <git url> <rev> <desc>
 KallRecon https://github.com/Dere3046/KallRecon.git 60df897e8d09a9b616637f6d101126f71e199f33 kernel symbol recovery
-Type_info https://github.com/Dere3046/Type_info.git 8f2a3a2 runtime struct layout via BTF
+Type_info https://github.com/Dere3046/Type_info.git b5467a4c3b9d95998d126459ba6f53f263ea4a22 runtime struct layout via BTF
 hidemod https://github.com/Dere3046/hidemod.git ff9a3d5 hide module from module_list
-KernCall https://github.com/Dere3046/KernCall.git 51b78c7 syscall channel over ni_syscall
+KernCall https://github.com/Dere3046/KernCall.git 284b5040a269b9ac20820cabd279e4dfdf0c32bf syscall channel over ni_syscall
 rwMemory https://github.com/Dere3046/rwMemory.git 2a45260 cross process memory rw
-HooKern https://github.com/Dere3046/HooKern.git b86b55c3b8ad170fac6ca18bac6adea1288b8da4 kernel hook toolbox
+HooKern https://github.com/Dere3046/HooKern.git 629f484ceb21bb3bf3c43c7f441878504416ae2d kernel hook toolbox
 MountHide https://github.com/Dere3046/MountHide.git 4cfb3a1 mount output hiding
 BlockDeviceHook https://github.com/Dere3046/BlockDeviceHook.git 3e00d66 block device protection
 rust_support https://github.com/Dere3046/RaanaSDK.git 44dea3a rust runtime provider

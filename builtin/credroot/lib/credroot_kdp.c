@@ -138,8 +138,9 @@ static void __nocfi kdp_commit_worker(struct work_struct *work)
 #endif
     }
 
-    if (cr_abort_creds)
+    if (cr_abort_creds) {
         cr_abort_creds(cw->rw_cred);
+    }
     cw->rw_cred = NULL;
     credroot_put_cred(old_cred);
     credroot_put_cred(old_cred);
@@ -154,18 +155,21 @@ out:
 
 void __nocfi credroot_put_cred(const struct cred *cred)
 {
-    if (!cred)
+    if (!cred) {
         return;
+    }
 
     if (static_branch_unlikely(&credroot_kdp_key)) {
         struct cred *m = (struct cred *)cred;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
-        if (kdp_usecount_sub_and_test_fn(1, m))
+        if (kdp_usecount_sub_and_test_fn(1, m)) {
 #else
-        if (kdp_usecount_dec_and_test_fn(m))
+        if (kdp_usecount_dec_and_test_fn(m)) {
 #endif
-            if (cr_put_cred)
+            if (cr_put_cred) {
                 cr_put_cred(m);
+            }
+        }
     } else {
         put_cred(cred);
     }
@@ -176,11 +180,13 @@ int __nocfi credroot_commit_creds(struct cred *cred)
     struct kdp_commit_work cw;
     bool queued;
 
-    if (!cred)
+    if (!cred) {
         return -EINVAL;
+    }
 
-    if (!static_branch_unlikely(&credroot_kdp_key))
+    if (!static_branch_unlikely(&credroot_kdp_key)) {
         return cr_commit_creds ? cr_commit_creds(cred) : -ENODATA;
+    }
 
     INIT_WORK(&cw.work, kdp_commit_worker);
     init_completion(&cw.completion);
@@ -205,36 +211,41 @@ static int credroot_kdp_resolve(void);
 
 int credroot_kdp_init(void)
 {
-	int ret;
+    int ret;
 
-	ret = cr_resolve_tail();
-	if (ret)
-		return ret;
-	return credroot_kdp_resolve();
+    ret = cr_resolve_tail();
+    if (ret) {
+        return ret;
+    }
+    return credroot_kdp_resolve();
 }
 
 static int credroot_kdp_resolve(void)
 {
     prepare_ro_creds_fn = (prepare_ro_creds_t)hk_resolve("prepare_ro_creds");
     kdp_assign_pgd_fn = (kdp_assign_pgd_t)hk_resolve("kdp_assign_pgd");
-    if (!prepare_ro_creds_fn || !kdp_assign_pgd_fn)
+    if (!prepare_ro_creds_fn || !kdp_assign_pgd_fn) {
         return -ENODATA;
+    }
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
     kdp_usecount_sub_and_test_fn =
         (kdp_usecount_sub_and_test_t)hk_resolve("kdp_usecount_sub_and_test");
-    if (!kdp_usecount_sub_and_test_fn)
+    if (!kdp_usecount_sub_and_test_fn) {
         return -ENODATA;
+    }
 #else
     kdp_usecount_dec_and_test_fn =
         (kdp_usecount_dec_and_test_t)hk_resolve("kdp_usecount_dec_and_test");
-    if (!kdp_usecount_dec_and_test_fn)
+    if (!kdp_usecount_dec_and_test_fn) {
         return -ENODATA;
+    }
 #endif
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)
     inc_rlimit_ucounts_fn = (inc_rlimit_ucounts_t)hk_resolve("inc_rlimit_ucounts");
     dec_rlimit_ucounts_fn = (dec_rlimit_ucounts_t)hk_resolve("dec_rlimit_ucounts");
-    if (!inc_rlimit_ucounts_fn || !dec_rlimit_ucounts_fn)
+    if (!inc_rlimit_ucounts_fn || !dec_rlimit_ucounts_fn) {
         return -ENODATA;
+    }
 #endif
     static_branch_enable(&credroot_kdp_key);
     pr_info("KSU: Samsung KDP detected\n");

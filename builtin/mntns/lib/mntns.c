@@ -213,6 +213,7 @@ int mntns_enter_init(void)
 	struct path ns_path;
 	struct file *ns_file;
 	struct path saved_pwd;
+	struct path new_pwd;
 	char *buf;
 	char *pwd = NULL;
 	int fd;
@@ -220,14 +221,17 @@ int mntns_enter_init(void)
 	int err;
 
 	if (!mn_mntns_ops || !mn_ns_get_path || !mn_setns || !mn_sys_close ||
-	    !mn_dentry_open || !mn_path_get || !mn_set_fs_pwd)
+	    !mn_dentry_open || !mn_path_get || !mn_set_fs_pwd) {
 		return -ENODATA;
+	}
 
 	buf = kmalloc(PATH_MAX, GFP_KERNEL);
-	if (!buf)
+	if (!buf) {
 		return -ENOMEM;
-	if (!current->fs)
+	}
+	if (!current->fs) {
 		goto no_pwd;
+	}
 	spin_lock(&current->fs->lock);
 	saved_pwd = current->fs->pwd;
 	mn_call_path_get(&saved_pwd);
@@ -235,8 +239,9 @@ int mntns_enter_init(void)
 	pwd = d_path(&saved_pwd, buf, PATH_MAX);
 	path_put(&saved_pwd);
 no_pwd:
-	if (IS_ERR(pwd))
+	if (IS_ERR(pwd)) {
 		pwd = NULL;
+	}
 
 	task = mn_find_init();
 	if (!task) {
@@ -266,8 +271,6 @@ no_pwd:
 	mn_call_close(fd);
 
 	if (!ret && pwd) {
-		struct path new_pwd;
-
 		err = kern_path(pwd, 0, &new_pwd);
 		if (!err) {
 			mn_call_set_fs_pwd(current->fs, &new_pwd);
@@ -283,15 +286,18 @@ int mntns_enter_individual(void)
 	struct path root_path;
 	int ret;
 
-	if (!mn_ksys_unshare || !mn_path_mount || !mn_path_get)
+	if (!mn_ksys_unshare || !mn_path_mount || !mn_path_get) {
 		return -ENODATA;
+	}
 
 	ret = mn_call_unshare(CLONE_NEWNS);
-	if (ret)
+	if (ret) {
 		return ret;
+	}
 
-	if (!current->fs)
+	if (!current->fs) {
 		return -EINVAL;
+	}
 	spin_lock(&current->fs->lock);
 	root_path = current->fs->root;
 	mn_call_path_get(&root_path);

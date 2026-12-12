@@ -73,11 +73,13 @@ static bool sc_has_exiting_gate(const u32 *insn, u32 count)
 
 	for (i = 0; i < count; i++) {
 		if ((insn[i] & SC_ARM64_BIT_BRANCH_MASK) !=
-		    SC_ARM64_BIT_BRANCH_OPC)
+		    SC_ARM64_BIT_BRANCH_OPC) {
 			continue;
+		}
 		if (((insn[i] >> 19) & SC_ARM64_BIT_POS_MASK) ==
-		    SC_PF_EXITING_BIT)
+		    SC_PF_EXITING_BIT) {
 			return true;
+		}
 	}
 	return false;
 }
@@ -101,19 +103,24 @@ static void sc_probe_release_shape(unsigned long addr)
 	u32 insn[SC_PROBE_INSNS];
 	u32 count;
 
-	if (!addr || !sc_sym.copy_from_kernel_nofault)
+	if (!addr || !sc_sym.copy_from_kernel_nofault) {
 		return;
+	}
 	if (sc_sym.lookup_size_offset &&
-	    sc_call_lookup_size(addr, &size, NULL))
+	    sc_call_lookup_size(addr, &size, NULL)) {
 		size = 0;
-	if (!size)
+	}
+	if (!size) {
 		size = sizeof(insn);
+	}
 	count = min_t(unsigned long, size, sizeof(insn)) / sizeof(insn[0]);
-	if (!count)
+	if (!count) {
 		return;
+	}
 	if (sc_call_copy_nofault(insn, (const void *)addr,
-					    count * sizeof(insn[0])))
+					    count * sizeof(insn[0]))) {
 		return;
+	}
 	sc_exiting_gate = sc_has_exiting_gate(insn, count);
 }
 
@@ -122,12 +129,15 @@ static bool sc_read_member(struct ti_ctx *ctx, const char *type,
 {
 	u32 id, bit_off, bit_sz;
 
-	if (ti_type_by_name(ctx, type, BIT(SC_BTF_KIND_STRUCT), &id))
+	if (ti_type_by_name(ctx, type, BIT(SC_BTF_KIND_STRUCT), &id)) {
 		return false;
-	if (ti_member_off(ctx, id, member, &bit_off, &bit_sz))
+	}
+	if (ti_member_off(ctx, id, member, &bit_off, &bit_sz)) {
 		return false;
-	if (bit_off % 8 || bit_sz != 0)
+	}
+	if (bit_off % 8 || bit_sz != 0) {
 		return false;
+	}
 	*out = bit_off / 8;
 	return true;
 }
@@ -137,8 +147,9 @@ int seccomp_init(const struct seccomp_cfg *cfg)
 	struct ti_resolver res;
 	int ret;
 
-	if (!cfg || !cfg->resolve)
+	if (!cfg || !cfg->resolve) {
 		return -EINVAL;
+	}
 	res.name_to_addr = cfg->resolve;
 
 	memset(&sc_geo, 0, sizeof(sc_geo));
@@ -154,8 +165,9 @@ int seccomp_init(const struct seccomp_cfg *cfg)
 		sc_btf = ti_base();
 	} else {
 		ret = ti_init(&res);
-		if (ret)
+		if (ret) {
 			goto err_exit;
+		}
 		sc_btf = ti_base();
 		sc_ti_owner = true;
 	}
@@ -199,8 +211,9 @@ err_exit:
 
 void seccomp_exit(void)
 {
-	if (sc_ti_owner)
+	if (sc_ti_owner) {
 		ti_exit();
+	}
 	sc_btf = NULL;
 	sc_ti_owner = false;
 	memset(&sc_geo, 0, sizeof(sc_geo));
@@ -235,8 +248,9 @@ static struct task_struct *sc_shape_alloc(struct task_struct *tsk)
 	 * it only carries the fields the release routine reads.
 	 */
 	shape = kzalloc(sizeof(*shape), GFP_KERNEL);
-	if (!shape)
+	if (!shape) {
 		return NULL;
+	}
 
 	memcpy(shape, tsk, offsetof(struct task_struct, seccomp) +
 			    sizeof(struct seccomp));
@@ -256,12 +270,14 @@ static int sc_release_saved(struct task_struct *tsk, bool disable)
 	void *filter;
 
 	sighand = sc_task_sighand(tsk);
-	if (!sighand)
+	if (!sighand) {
 		return -EINVAL;
+	}
 
 	shape = sc_shape_alloc(tsk);
-	if (!shape)
+	if (!shape) {
 		return -ENOMEM;
+	}
 
 	spin_lock_irq(&sighand->siglock);
 	filter = tsk->seccomp.filter;
@@ -292,10 +308,12 @@ static int sc_release_saved(struct task_struct *tsk, bool disable)
 
 int seccomp_disable_current(void)
 {
-	if (!sc_geo.ok || !sc_sym.filter_release)
+	if (!sc_geo.ok || !sc_sym.filter_release) {
 		return -ENODATA;
-	if (!current->sighand)
+	}
+	if (!current->sighand) {
 		return 0;
+	}
 
 	return sc_release_saved(current, true);
 }
@@ -306,33 +324,38 @@ int seccomp_disable_current(void)
  */
 int sc_filter_release(struct task_struct *tsk)
 {
-	if (!tsk)
+	if (!tsk) {
 		return -EINVAL;
-	if (!sc_geo.ok || !sc_sym.filter_release)
+	}
+	if (!sc_geo.ok || !sc_sym.filter_release) {
 		return -ENODATA;
+	}
 
 	return sc_release_saved(tsk, false);
 }
 
 void *seccomp_filter_of(struct task_struct *tsk)
 {
-	if (!tsk || !sc_geo.ok)
+	if (!tsk || !sc_geo.ok) {
 		return NULL;
+	}
 	return tsk->seccomp.filter;
 }
 
 int seccomp_cache_allow(void *filter, int nr)
 {
-	if (!filter || !sc_geo.ok || nr < 0)
+	if (!filter || !sc_geo.ok || nr < 0) {
 		return -EINVAL;
+	}
 	set_bit(nr, sc_bitmap(filter));
 	return 0;
 }
 
 int seccomp_cache_clear(void *filter, int nr)
 {
-	if (!filter || !sc_geo.ok || nr < 0)
+	if (!filter || !sc_geo.ok || nr < 0) {
 		return -EINVAL;
+	}
 	clear_bit(nr, sc_bitmap(filter));
 	return 0;
 }
