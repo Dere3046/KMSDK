@@ -358,6 +358,7 @@ void kevent_exit(void)
 	}
 	rcu_assign_pointer(kevent_live, NULL);
 	mutex_unlock(&kevent_lock);
+	synchronize_rcu();
 
 	spin_lock_irqsave(&ring->lock, irq_flags);
 	ring->closed = true;

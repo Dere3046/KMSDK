@@ -15,6 +15,7 @@
 #include <linux/capability.h>
 #include <linux/uidgid.h>
 #include <linux/mutex.h>
+#include <linux/refcount.h>
 #include <linux/version.h>
 
 #include "hk.h"
@@ -39,6 +40,16 @@ struct cr_syms {
 };
 
 static struct cr_syms cr_sym;
+
+static inline bool cr_usage_dec_atomic(atomic_t *u)
+{
+	return atomic_dec_and_test(u);
+}
+
+static inline bool cr_usage_dec_refcount(refcount_t *u)
+{
+	return refcount_dec_and_test(u);
+}
 
 /*
  * Two callers that swap the cred of one task at the same time both read the
@@ -111,11 +122,13 @@ int credroot_init(void)
 
 	if (!cr_sym.prepare_creds || !cr_sym.abort_creds || !cr_sym.alloc_uid ||
 	    !cr_sym.groups_alloc || !cr_sym.groups_sort || !cr_sym.set_groups ||
-	    !cr_sym.groups_free)
+	    !cr_sym.groups_free) {
 		goto missing;
+	}
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)
-	if (!cr_sym.set_cred_ucounts)
+	if (!cr_sym.set_cred_ucounts) {
 		goto missing;
+	}
 #endif
 	return 0;
 
@@ -140,12 +153,17 @@ static int credroot_root_groups(struct cred *c)
 	struct group_info *gi;
 
 	gi = cr_call_groups_alloc(1);
-	if (!gi)
+	if (!gi) {
 		return -ENOMEM;
+	}
 	gi->gid[0] = GLOBAL_ROOT_GID;
 	cr_call_groups_sort(gi);
 	cr_call_set_groups(c, gi);
-	cr_call_groups_free(gi);
+	if (_Generic(&gi->usage,
+		     atomic_t *: cr_usage_dec_atomic,
+		     refcount_t *: cr_usage_dec_refcount)(&gi->usage)) {
+		cr_call_groups_free(gi);
+	}
 	return 0;
 }
 
@@ -172,13 +190,15 @@ static int credroot_new_root_creds(struct cred *c)
 	c->cap_ambient = CAP_FULL_SET;
 
 	user = cr_call_alloc_uid(c->uid);
-	if (!user)
+	if (!user) {
 		return -ENOMEM;
+	}
 	free_uid(c->user);
 	c->user = user;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)
-	if (cr_call_set_ucounts(c))
+	if (cr_call_set_ucounts(c)) {
 		return -EAGAIN;
+	}
 #endif
 	return credroot_root_groups(c);
 }
@@ -188,21 +208,26 @@ int credroot_mark_root(pid_t pid)
 	struct pid *pid_struct;
 	struct task_struct *task;
 	struct cred *new_cred;
-	struct cred *old_cred;
+	const struct cred *old_real;
+	const struct cred *old_cred;
 	int ret;
 
-	if (!cr_sym.prepare_creds)
+	if (!cr_sym.prepare_creds) {
 		return -ENODATA;
-	if (!pid)
+	}
+	if (!pid) {
 		return -EINVAL;
+	}
 
 	pid_struct = find_get_pid(pid);
-	if (!pid_struct)
+	if (!pid_struct) {
 		return -ESRCH;
+	}
 	task = get_pid_task(pid_struct, PIDTYPE_PID);
 	put_pid(pid_struct);
-	if (!task)
+	if (!task) {
 		return -ESRCH;
+	}
 
 	new_cred = cr_call_prepare();
 	if (!new_cred) {
@@ -211,8 +236,9 @@ int credroot_mark_root(pid_t pid)
 	}
 
 	ret = credroot_new_root_creds(new_cred);
-	if (ret)
+	if (ret) {
 		goto abort;
+	}
 
 	/*
 	 * Both pointers of the task are published, the file and capability
@@ -223,18 +249,18 @@ int credroot_mark_root(pid_t pid)
 	 * the hidden single process root this library exists for.
 	 */
 	mutex_lock(&cr_swap_lock);
-	old_cred = (struct cred *)task->cred;
+	old_real = rcu_access_pointer(task->real_cred);
+	old_cred = rcu_access_pointer(task->cred);
+	get_cred(new_cred);
 	rcu_assign_pointer(task->real_cred, new_cred);
 	rcu_assign_pointer(task->cred, new_cred);
 
 	/*
-	 * The new cred replaces the reference of the task, so the old one is
-	 * dropped by hand, abort_creds would free a cred that a task is still
-	 * running on. The drop goes through put_cred, the memory is released from
-	 * an RCU callback once readers that already picked up the old pointer are
-	 * gone. The cred of 5.10 and later also lives in the private cred_jar
-	 * cache, so an immediate free would be a cache mismatch.
+	 * The new cred replaces the two references of the task (real_cred and
+	 * cred), so both old pointers are dropped through put_cred once the
+	 * swap is published.
 	 */
+	put_cred(old_real);
 	put_cred(old_cred);
 	mutex_unlock(&cr_swap_lock);
 

@@ -223,6 +223,27 @@ static int sid_lookup_policy(const char *context, u32 *sid)
 	return 0;
 }
 
+static void sid_cache_resync_locked(void)
+{
+	u32 value;
+	int error;
+	int i;
+
+	memset(sid_cache, 0, sizeof(sid_cache));
+	sid_cache_next = 0;
+	for (i = 0; i < SID_FIXED_SLOTS; i++) {
+		WRITE_ONCE(sid_fixed_sid[i], 0);
+		if (!sid_fixed_context[i]) {
+			continue;
+		}
+		error = sid_lookup_policy(sid_fixed_context[i], &value);
+		if (error) {
+			continue;
+		}
+		WRITE_ONCE(sid_fixed_sid[i], value);
+	}
+}
+
 int sid_init(const struct sid_config *config)
 {
 	unsigned long address;
@@ -232,8 +253,10 @@ int sid_init(const struct sid_config *config)
 	if (!config || !config->resolve) {
 		return -EINVAL;
 	}
+	mutex_lock(&sid_lock);
 	if (sid_cfg.resolve) {
-		return -EALREADY;
+		error = -EALREADY;
+		goto out;
 	}
 
 	sid_cfg = *config;
@@ -251,15 +274,15 @@ int sid_init(const struct sid_config *config)
 	if (!sid_fn_secctx_to_secid || !sid_fn_secid_to_secctx ||
 	    !sid_fn_release_secctx || !sid_fn_read_nofault ||
 	    !sid_fn_write_nofault || !address) {
-		sid_reset();
-		return -ENOSYS;
+		error = -ENOSYS;
+		goto err_reset;
 	}
 	sid_state_address = address;
 
 	address = sid_resolve("selinux_blob_sizes");
 	if (!address) {
-		sid_reset();
-		return -ENOSYS;
+		error = -ENOSYS;
+		goto err_reset;
 	}
 	if (!sid_read_kernel((const void *)(address +
 					     offsetof(struct lsm_blob_sizes,
@@ -269,18 +292,21 @@ int sid_init(const struct sid_config *config)
 					     offsetof(struct lsm_blob_sizes,
 						      lbs_inode)),
 			     &blob[1], sizeof(blob[1]))) {
-		sid_reset();
-		return -EFAULT;
+		error = -EFAULT;
+		goto err_reset;
 	}
 	sid_blob_cred = blob[0];
 	sid_blob_inode = blob[1];
 
-	error = sid_cache_resync();
-	if (error) {
-		sid_reset();
-		return error;
-	}
-	return 0;
+	sid_cache_resync_locked();
+	error = 0;
+	goto out;
+
+err_reset:
+	sid_reset();
+out:
+	mutex_unlock(&sid_lock);
+	return error;
 }
 
 void sid_exit(void)
@@ -292,28 +318,16 @@ void sid_exit(void)
 
 int sid_cache_resync(void)
 {
-	u32 value;
-	int error;
-	int i;
-
 	if (!sid_cfg.resolve) {
 		return -ENODEV;
 	}
 
 	mutex_lock(&sid_lock);
-	memset(sid_cache, 0, sizeof(sid_cache));
-	sid_cache_next = 0;
-	for (i = 0; i < SID_FIXED_SLOTS; i++) {
-		WRITE_ONCE(sid_fixed_sid[i], 0);
-		if (!sid_fixed_context[i]) {
-			continue;
-		}
-		error = sid_lookup_policy(sid_fixed_context[i], &value);
-		if (error) {
-			continue;
-		}
-		WRITE_ONCE(sid_fixed_sid[i], value);
+	if (!sid_cfg.resolve) {
+		mutex_unlock(&sid_lock);
+		return -ENODEV;
 	}
+	sid_cache_resync_locked();
 	mutex_unlock(&sid_lock);
 	return 0;
 }
@@ -333,6 +347,10 @@ int sid_of(const char *context, u32 *sid)
 	}
 
 	mutex_lock(&sid_lock);
+	if (!sid_cfg.resolve) {
+		mutex_unlock(&sid_lock);
+		return -ENODEV;
+	}
 	for (i = 0; i < SID_FIXED_SLOTS; i++) {
 		if (!sid_fixed_context[i]) {
 			continue;

@@ -17,6 +17,7 @@
 #include <linux/mount.h>
 #include <linux/sched.h>
 #include <linux/fs_struct.h>
+#include <linux/spinlock.h>
 #include <uapi/linux/mount.h>
 #include <linux/version.h>
 #include <linux/cred.h>
@@ -107,28 +108,28 @@ int mntns_init(void)
 	addr = hk_resolve("__arm64_sys_setns");
 	if (!addr) {
 		pr_info("[mntns] no __arm64_sys_setns\n");
-		return -ENODATA;
+		goto fail;
 	}
 	mn_setns = (long (*)(const struct pt_regs *))addr;
 
 	addr = hk_resolve("__arm64_sys_close");
 	if (!addr) {
 		pr_info("[mntns] no __arm64_sys_close\n");
-		return -ENODATA;
+		goto fail;
 	}
 	mn_sys_close = (long (*)(const struct pt_regs *))addr;
 
 	addr = hk_resolve("mntns_operations");
 	if (!addr) {
 		pr_info("[mntns] no mntns_operations\n");
-		return -ENODATA;
+		goto fail;
 	}
 	mn_mntns_ops = (struct proc_ns_operations *)addr;
 
 	addr = hk_resolve("ns_get_path");
 	if (!addr) {
 		pr_info("[mntns] no ns_get_path\n");
-		return -ENODATA;
+		goto fail;
 	}
 	mn_ns_get_path = (long (*)(struct path *, struct task_struct *,
 				   const struct proc_ns_operations *))addr;
@@ -136,14 +137,14 @@ int mntns_init(void)
 	addr = hk_resolve("ksys_unshare");
 	if (!addr) {
 		pr_info("[mntns] no ksys_unshare\n");
-		return -ENODATA;
+		goto fail;
 	}
 	mn_ksys_unshare = (long (*)(unsigned long))addr;
 
 	addr = hk_resolve("path_mount");
 	if (!addr) {
 		pr_info("[mntns] no path_mount\n");
-		return -ENODATA;
+		goto fail;
 	}
 	mn_path_mount = (int (*)(const char *, struct path *, const char *,
 				 unsigned long, void *))addr;
@@ -151,7 +152,7 @@ int mntns_init(void)
 	addr = hk_resolve("dentry_open");
 	if (!addr) {
 		pr_info("[mntns] no dentry_open\n");
-		return -ENODATA;
+		goto fail;
 	}
 	mn_dentry_open = (struct file *(*)(const struct path *, int,
 					   const struct cred *))addr;
@@ -159,18 +160,22 @@ int mntns_init(void)
 	addr = hk_resolve("path_get");
 	if (!addr) {
 		pr_info("[mntns] no path_get\n");
-		return -ENODATA;
+		goto fail;
 	}
 	mn_path_get = (void (*)(struct path *))addr;
 
 	addr = hk_resolve("set_fs_pwd");
 	if (!addr) {
 		pr_info("[mntns] no set_fs_pwd\n");
-		return -ENODATA;
+		goto fail;
 	}
 	mn_set_fs_pwd = (void (*)(struct fs_struct *, const struct path *))addr;
 
 	return 0;
+
+fail:
+	mntns_exit();
+	return -ENODATA;
 }
 
 void mntns_exit(void)
@@ -208,6 +213,7 @@ int mntns_enter_init(void)
 	struct path ns_path;
 	struct file *ns_file;
 	struct path saved_pwd;
+	struct path new_pwd;
 	char *buf;
 	char *pwd = NULL;
 	int fd;
@@ -215,21 +221,27 @@ int mntns_enter_init(void)
 	int err;
 
 	if (!mn_mntns_ops || !mn_ns_get_path || !mn_setns || !mn_sys_close ||
-	    !mn_dentry_open || !mn_path_get || !mn_set_fs_pwd)
+	    !mn_dentry_open || !mn_path_get || !mn_set_fs_pwd) {
 		return -ENODATA;
+	}
 
 	buf = kmalloc(PATH_MAX, GFP_KERNEL);
-	if (!buf)
+	if (!buf) {
 		return -ENOMEM;
-	if (!current->fs)
+	}
+	if (!current->fs) {
 		goto no_pwd;
+	}
+	spin_lock(&current->fs->lock);
 	saved_pwd = current->fs->pwd;
 	mn_call_path_get(&saved_pwd);
+	spin_unlock(&current->fs->lock);
 	pwd = d_path(&saved_pwd, buf, PATH_MAX);
 	path_put(&saved_pwd);
 no_pwd:
-	if (IS_ERR(pwd))
+	if (IS_ERR(pwd)) {
 		pwd = NULL;
+	}
 
 	task = mn_find_init();
 	if (!task) {
@@ -259,8 +271,6 @@ no_pwd:
 	mn_call_close(fd);
 
 	if (!ret && pwd) {
-		struct path new_pwd;
-
 		err = kern_path(pwd, 0, &new_pwd);
 		if (!err) {
 			mn_call_set_fs_pwd(current->fs, &new_pwd);
@@ -276,17 +286,22 @@ int mntns_enter_individual(void)
 	struct path root_path;
 	int ret;
 
-	if (!mn_ksys_unshare || !mn_path_mount)
+	if (!mn_ksys_unshare || !mn_path_mount || !mn_path_get) {
 		return -ENODATA;
+	}
 
 	ret = mn_call_unshare(CLONE_NEWNS);
-	if (ret)
+	if (ret) {
 		return ret;
+	}
 
-	if (!current->fs)
+	if (!current->fs) {
 		return -EINVAL;
+	}
+	spin_lock(&current->fs->lock);
 	root_path = current->fs->root;
 	mn_call_path_get(&root_path);
+	spin_unlock(&current->fs->lock);
 	ret = mn_call_path_mount(NULL, &root_path, NULL, MS_PRIVATE | MS_REC,
 				 NULL);
 	path_put(&root_path);

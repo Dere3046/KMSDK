@@ -9,6 +9,7 @@
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/pgtable.h>
+#include <linux/string.h>
 #include <asm/memory.h>
 #include <asm/pgtable.h>
 
@@ -97,56 +98,61 @@ int pg_init(const struct pg_cfg *cfg)
 {
 	unsigned long addr;
 
+	memset(&pg_sym, 0, sizeof(pg_sym));
 	if (!cfg || !cfg->resolve) {
 		return -EINVAL;
 	}
 
 	addr = cfg->resolve("find_get_pid");
 	if (!addr) {
-		return -ENODATA;
+		goto err_exit;
 	}
 	pg_sym.find_get_pid = (struct pid *(*)(int))addr;
 
 	addr = cfg->resolve("get_pid_task");
 	if (!addr) {
-		return -ENODATA;
+		goto err_exit;
 	}
 	pg_sym.get_pid_task = (struct task_struct *(*)(struct pid *,
 						       enum pid_type))addr;
 
 	addr = cfg->resolve("put_pid");
 	if (!addr) {
-		return -ENODATA;
+		goto err_exit;
 	}
 	pg_sym.put_pid = (void (*)(struct pid *))addr;
 
 	addr = cfg->resolve("put_task_struct");
 	if (!addr) {
-		return -ENODATA;
+		goto err_exit;
 	}
 	pg_sym.put_task_struct = (void (*)(struct task_struct *))addr;
 
 	addr = cfg->resolve("get_task_mm");
 	if (!addr) {
-		return -ENODATA;
+		goto err_exit;
 	}
 	pg_sym.get_task_mm = (struct mm_struct *(*)(struct task_struct *))addr;
 
 	addr = cfg->resolve("mmput");
 	if (!addr) {
-		return -ENODATA;
+		goto err_exit;
 	}
 	pg_sym.mmput = (void (*)(struct mm_struct *))addr;
 
 	addr = cfg->resolve("copy_from_kernel_nofault");
 	if (!addr) {
-		return -ENODATA;
+		goto err_exit;
 	}
 	pg_sym.copy_from_kernel_nofault = (long (*)(void *, const void *,
 						    size_t))addr;
 
 	pg_on = true;
 	return 0;
+
+err_exit:
+	pg_exit();
+	return -ENODATA;
 }
 
 void pg_exit(void)
@@ -247,7 +253,9 @@ void pg_close(struct pg_ctx *ctx)
 	if (!ctx || !ctx->mm) {
 		return;
 	}
-	pg_mm_put(ctx->mm);
+	if (pg_sym.mmput) {
+		pg_mm_put(ctx->mm);
+	}
 	ctx->mm = NULL;
 	ctx->pid = 0;
 }

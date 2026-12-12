@@ -4,9 +4,10 @@ set -e
 
 cd "$(dirname "$0")/.."
 
-while read -r name url rev desc; do
+while read -r name url rev desc || [ -n "$name" ]; do
 	[ -z "$name" ] && continue
 	case $name in \#*) continue ;; esac
+	[ "$url" = "builtin" ] && continue
 	if [ -d "libs/$name" ]; then
 		echo "skip $name"
 	else
