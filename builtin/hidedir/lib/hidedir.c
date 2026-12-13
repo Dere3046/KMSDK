@@ -100,10 +100,14 @@ static int hd_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 	}
 
 	orig_actor = ctx->actor;
-	xa_lock_irqsave(&hd_actors, flags);
-	prev = __xa_store(&hd_actors, (unsigned long)ctx,
-			  (void *)orig_actor, GFP_ATOMIC);
-	xa_unlock_irqrestore(&hd_actors, flags);
+	/*
+	 * Android 5.10 GKI trims __xa_store out of KMI; xa_store is
+	 * exported, so disable local irqs around it to preserve irq safety.
+	 */
+	local_irq_save(flags);
+	prev = xa_store(&hd_actors, (unsigned long)ctx,
+			(void *)orig_actor, GFP_ATOMIC);
+	local_irq_restore(flags);
 	if (xa_is_err(prev)) {
 		return 1;
 	}
@@ -121,9 +125,10 @@ static int hd_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	unsigned long flags;
 
 	(void)regs;
-	xa_lock_irqsave(&hd_actors, flags);
-	__xa_erase(&hd_actors, (unsigned long)e->ctx);
-	xa_unlock_irqrestore(&hd_actors, flags);
+	/* Android 5.10 GKI trims __xa_erase out of KMI; xa_erase is exported. */
+	local_irq_save(flags);
+	xa_erase(&hd_actors, (unsigned long)e->ctx);
+	local_irq_restore(flags);
 	e->ctx->actor = e->orig_actor;
 	atomic_dec(&hd_inflight);
 	return 0;
