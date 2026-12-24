@@ -8,23 +8,23 @@ HooKern https://github.com/Dere3046/HooKern.git 4056204b85dd2bbde2d2d49ebd7448c2
 MountHide https://github.com/Dere3046/MountHide.git 4cfb3a1 mount output hiding
 BlockDeviceHook https://github.com/Dere3046/BlockDeviceHook.git 3e00d66 block device protection
 rust_support https://github.com/Dere3046/RaanaSDK.git 44dea3a rust runtime provider
-atmm builtin - AT hardware address translation
-credroot builtin - cred replace privilege escalation
-hwbreakpoint builtin - hardware breakpoint debug
-hidedir builtin - proc directory hiding
-seccomp builtin - seccomp filter cache control
-kfile builtin - kernel file io with cred override
-mntns builtin - mount namespace enter
-moduleblacklist builtin - module blacklist merge
-selinuxhide builtin - selinux setprocattr spoof
-sepolicy builtin - selinux policy injection
-kevent builtin - kernel userspace event queue
-apksig builtin - apk v2 signature fingerprint
-pkgwatch builtin - package list watch and manager scan
-execshim builtin - exec path and env rewrite
-uiddb builtin - uid keyed record store
-selinuxid builtin - SELinux identity primitives
-pgtool builtin - page table read only inspection
-fdwrap builtin - cross domain fd bridge
-sulog builtin - su audit event payload
-vendorcompat builtin - vendor compatibility route layer
+atmm builtin 074bdc4289c3e4db4640d94cff17c13a7761e060 AT hardware address translation
+credroot builtin 074bdc4289c3e4db4640d94cff17c13a7761e060 cred replace privilege escalation
+hwbreakpoint builtin 074bdc4289c3e4db4640d94cff17c13a7761e060 hardware breakpoint debug
+hidedir builtin aace2fc6fce8bc08221f4edb9a092f5e72b3be91 proc directory hiding
+seccomp builtin 074bdc4289c3e4db4640d94cff17c13a7761e060 seccomp filter cache control
+kfile builtin 074bdc4289c3e4db4640d94cff17c13a7761e060 kernel file io with cred override
+mntns builtin 074bdc4289c3e4db4640d94cff17c13a7761e060 mount namespace enter
+moduleblacklist builtin 074bdc4289c3e4db4640d94cff17c13a7761e060 module blacklist merge
+selinuxhide builtin 074bdc4289c3e4db4640d94cff17c13a7761e060 selinux setprocattr spoof
+sepolicy builtin 074bdc4289c3e4db4640d94cff17c13a7761e060 selinux policy injection
+kevent builtin 566da3f1e692c3e91df8bdb8c4677892036073c9 kernel userspace event queue
+apksig builtin 729b7f977aafed24fceb9166f0d78ede51cee354 apk v2 signature fingerprint
+pkgwatch builtin 074bdc4289c3e4db4640d94cff17c13a7761e060 package list watch and manager scan
+execshim builtin 729b7f977aafed24fceb9166f0d78ede51cee354 exec path and env rewrite
+uiddb builtin 074bdc4289c3e4db4640d94cff17c13a7761e060 uid keyed record store
+selinuxid builtin 873012b1cd8a41eeadb29b913190288ee961791d SELinux identity primitives
+pgtool builtin 566da3f1e692c3e91df8bdb8c4677892036073c9 page table read only inspection
+fdwrap builtin 566da3f1e692c3e91df8bdb8c4677892036073c9 cross domain fd bridge
+sulog builtin 729b7f977aafed24fceb9166f0d78ede51cee354 su audit event payload
+vendorcompat builtin 074bdc4289c3e4db4640d94cff17c13a7761e060 vendor compatibility route layer

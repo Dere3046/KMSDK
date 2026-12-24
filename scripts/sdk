@@ -35,6 +35,16 @@ head_rev() {
 	git ls-remote "$1" HEAD 2>/dev/null | awk '{print $1}'
 }
 
+builtin_latest_rev() {
+	bname=$1
+	git -C "$SDKDIR" fetch origin >/dev/null 2>&1 || true
+	rev=$(git -C "$SDKDIR" log -n 1 --format=%H origin/HEAD -- "builtin/$bname" 2>/dev/null || true)
+	if [ -z "$rev" ]; then
+		rev=$(git -C "$SDKDIR" log -n 1 --format=%H HEAD -- "builtin/$bname" 2>/dev/null || true)
+	fi
+	echo "$rev"
+}
+
 case $cmd in
 ls)
 	awk 'NF && $1 !~ /^#/ {d=$4; for(i=5;i<=NF;i++) d=d" "$i; printf "%-14s %s\n", $1, d}' "$REGLIST"
@@ -89,8 +99,11 @@ update)
 	url=$(reg_url "$name")
 	[ -n "$url" ] || { echo "unknown lib: $name"; exit 1; }
 	if [ "$rev" = "latest" ]; then
-		[ "$url" != "builtin" ] || { echo "builtin lib has no latest rev: $name"; exit 1; }
-		rev=$(head_rev "$url")
+		if [ "$url" = "builtin" ]; then
+			rev=$(builtin_latest_rev "$name")
+		else
+			rev=$(head_rev "$url")
+		fi
 		[ -z "$rev" ] && { echo "cannot resolve latest for $name"; exit 1; }
 	elif [ -z "$rev" ]; then
 		rev=$(reg_rev "$name")
@@ -180,10 +193,55 @@ latest)
 	valid_name "$name" || { echo "invalid lib name: $name"; exit 1; }
 	url=$(reg_url "$name")
 	[ -z "$url" ] && { echo "unknown lib: $name"; exit 1; }
-	[ "$url" != "builtin" ] || { echo "builtin lib has no latest rev: $name"; exit 1; }
-	rev=$(head_rev "$url")
+	if [ "$url" = "builtin" ]; then
+		rev=$(builtin_latest_rev "$name")
+	else
+		rev=$(head_rev "$url")
+	fi
 	[ -z "$rev" ] && { echo "cannot resolve latest for $name"; exit 1; }
 	echo "$rev"
+	;;
+bump-builtin)
+	target=${1:-}
+	[ -d "$SDKDIR/builtin" ] || { echo "builtin directory missing in $SDKDIR"; exit 1; }
+	if [ -n "$target" ]; then
+		valid_name "$target" || { echo "invalid lib name: $target"; exit 1; }
+		[ -d "$SDKDIR/builtin/$target" ] || { echo "unknown builtin: $target"; exit 1; }
+		rev=$(git -C "$SDKDIR" log -n 1 --format=%H -- "builtin/$target")
+		[ -n "$rev" ] || { echo "no git history for builtin/$target"; exit 1; }
+		tmp=$REGLIST.$$
+		trap 'rm -f "$tmp"' 0
+		awk -v n="$target" -v r="$rev" 'NF && $1==n && $2=="builtin" {$3=r} {print}' "$REGLIST" > "$tmp"
+		mv "$tmp" "$REGLIST"
+		echo "bumped $target -> $rev"
+	else
+		tmp=$REGLIST.$$
+		trap 'rm -f "$tmp"' 0
+		: > "$tmp"
+		while IFS= read -r line || [ -n "$line" ]; do
+			case $line in
+			""|\#*) printf '%s\n' "$line" >> "$tmp" ;;
+			*)
+				set -- $line
+				if [ "$2" = "builtin" ]; then
+					n=$1
+					shift 3
+					rev=$(git -C "$SDKDIR" log -n 1 --format=%H -- "builtin/$n")
+					[ -n "$rev" ] || { echo "no git history for builtin/$n"; exit 1; }
+					if [ "$#" -gt 0 ]; then
+						printf '%s builtin %s %s\n' "$n" "$rev" "$*" >> "$tmp"
+					else
+						printf '%s builtin %s\n' "$n" "$rev" >> "$tmp"
+					fi
+					echo "bumped $n -> $rev"
+				else
+					printf '%s\n' "$line" >> "$tmp"
+				fi
+				;;
+			esac
+		done < "$REGLIST"
+		mv "$tmp" "$REGLIST"
+	fi
 	;;
 self)
 	url=$(git -C "$SDKDIR" remote get-url origin 2>/dev/null)
@@ -199,7 +257,7 @@ install)
 	exec "$SDKDIR/scripts/deploy-deps.sh" "$(pwd)"
 	;;
 *)
-	echo "usage: sdk <add|remove|update|latest|self|ls|audit|install>"
+	echo "usage: sdk <add|remove|update|latest|bump-builtin|self|ls|audit|install>"
 	exit 1
 	;;
 esac

@@ -2,7 +2,7 @@
 # deploy deps declared in a module deps.lst
 # usage: deploy-deps.sh <module dir>
 # deps.lst line format: <name> <rev>, url comes from the registry
-# builtin entries have url "builtin", they live in the SDK itself
+# builtin entries have url "builtin" and are extracted on demand into deps/<name>
 # closure walked from the libs deps.lst declares plus their recursive
 # DEPS_LIB_DEPS, an unused builtin never pulls its deps in, dedup by name
 set -e
@@ -13,6 +13,11 @@ REGLIST=$SDKDIR/libs.lst
 
 [ -n "$MODDIR" ] || { echo "usage: deploy-deps.sh <module dir>"; exit 1; }
 [ -f "$MODDIR/deps.lst" ] || { echo "no deps.lst in $MODDIR"; exit 1; }
+
+# migrate legacy full .sdk clones to sparse checkout without builtin/
+if [ "$(basename "$SDKDIR")" = ".sdk" ] && [ -d "$SDKDIR/builtin" ] && [ -d "$SDKDIR/.git" ]; then
+	git -C "$SDKDIR" sparse-checkout set --no-cone /libs.lst /scripts/ /tools/ >/dev/null 2>&1 || true
+fi
 
 validate_dep() {
 	validate_name=$1
@@ -31,6 +36,57 @@ validate_dep() {
 	return 0
 }
 
+deploy_builtin() {
+	bname=$1
+	brev=$2
+	bdest=$3
+	breg_rev=$4
+
+	if [ -z "$brev" ] || [ "$brev" = "-" ]; then
+		brev=$breg_rev
+	fi
+	[ -n "$brev" ] && [ "$brev" != "-" ] || { echo "no rev for builtin lib: $bname" >&2; exit 1; }
+
+	if [ -d "$bdest" ]; then
+		if validate_dep "$bname" "$bdest" 2>/dev/null &&
+		   [ -f "$bdest/.kmsdk-rev" ] &&
+		   [ "$(cat "$bdest/.kmsdk-rev")" = "$brev" ]; then
+			return 0
+		fi
+	fi
+
+	if ! git -C "$SDKDIR" cat-file -e "${brev}^{commit}" 2>/dev/null; then
+		git -C "$SDKDIR" fetch --depth=1 origin "$brev" >/dev/null 2>&1 ||
+			git -C "$SDKDIR" fetch origin >/dev/null 2>&1 || true
+	fi
+	if ! git -C "$SDKDIR" cat-file -e "${brev}^{commit}" 2>/dev/null; then
+		echo "cannot find builtin commit $brev for $bname" >&2
+		exit 1
+	fi
+
+	mkdir -p "$MODDIR/deps"
+	tmp=$MODDIR/deps/.${bname}.tmp.$$
+	rm -rf "$tmp"
+	mkdir -p "$tmp"
+	echo "builtin $bname @ $brev"
+	if ! git -C "$SDKDIR" archive "$brev" "builtin/$bname" | tar -x -C "$tmp" --strip-components=2; then
+		rm -rf "$tmp"
+		exit 1
+	fi
+	printf '%s\n' "$brev" > "$tmp/.kmsdk-rev"
+	if ! validate_dep "$bname" "$tmp"; then
+		rm -rf "$tmp"
+		exit 1
+	fi
+	if [ -d "$bdest" ]; then
+		rm -rf "$bdest"
+	fi
+	if ! mv "$tmp" "$bdest"; then
+		rm -rf "$tmp"
+		exit 1
+	fi
+}
+
 deploy_one() {
 	name=$1
 	rev=$2
@@ -40,6 +96,17 @@ deploy_one() {
 		echo "dependency destination is not a directory: $dest" >&2
 		exit 1
 	fi
+
+	line=$(awk -v n="$name" '!/^#/ && $1==n {print $2" "$3; exit}' "$REGLIST")
+	[ -z "$line" ] && { echo "unknown lib in registry: $name"; exit 1; }
+	url=${line% *}
+	reg_rev=${line#* }
+
+	if [ "$url" = "builtin" ]; then
+		deploy_builtin "$name" "$rev" "$dest" "$reg_rev"
+		return 0
+	fi
+
 	if [ -d "$dest" ]; then
 		validate_dep "$name" "$dest" || exit 1
 		if [ -n "$rev" ]; then
@@ -55,17 +122,6 @@ deploy_one() {
 				validate_dep "$name" "$dest" || exit 1
 			fi
 		fi
-		return 0
-	fi
-
-	line=$(awk -v n="$name" '!/^#/ && $1==n {print $2" "$3; exit}' "$REGLIST")
-	[ -z "$line" ] && { echo "unknown lib in registry: $name"; exit 1; }
-	url=${line% *}
-	reg_rev=${line#* }
-
-	if [ "$url" = "builtin" ]; then
-		[ -d "$SDKDIR/builtin/$name" ] || { echo "builtin lib missing: $name"; exit 1; }
-		echo "builtin $name"
 		return 0
 	fi
 
