@@ -2,8 +2,8 @@
 KallRecon https://github.com/Dere3046/KallRecon.git 60df897e8d09a9b616637f6d101126f71e199f33 kernel symbol recovery
 Type_info https://github.com/Dere3046/Type_info.git b5467a4c3b9d95998d126459ba6f53f263ea4a22 runtime struct layout via BTF
 hidemod https://github.com/Dere3046/hidemod.git ff9a3d5 hide module from module_list
-KernCall https://github.com/Dere3046/KernCall.git 284b5040a269b9ac20820cabd279e4dfdf0c32bf syscall channel over ni_syscall
-rwMemory https://github.com/Dere3046/rwMemory.git c7d62969cfdefe52cf71d26fb4baa76147c69e74 cross process memory rw
+KernCall https://github.com/Dere3046/KernCall.git c783d152822b16ea40bd0993598f594893d5a1dd syscall channel over ni_syscall
+rwMemory https://github.com/Dere3046/rwMemory.git 40d764ed0114cca6990f06315a2114c0cee71f57 cross process memory rw
 HooKern https://github.com/Dere3046/HooKern.git 4056204b85dd2bbde2d2d49ebd7448c2240ab921 kernel hook toolbox
 MountHide https://github.com/Dere3046/MountHide.git 4cfb3a1 mount output hiding
 BlockDeviceHook https://github.com/Dere3046/BlockDeviceHook.git 3e00d66 block device protection
@@ -11,7 +11,7 @@ rust_support https://github.com/Dere3046/RaanaSDK.git 44dea3a rust runtime provi
 atmm builtin 074bdc4289c3e4db4640d94cff17c13a7761e060 AT hardware address translation
 credroot builtin 074bdc4289c3e4db4640d94cff17c13a7761e060 cred replace privilege escalation
 hwbreakpoint builtin 074bdc4289c3e4db4640d94cff17c13a7761e060 hardware breakpoint debug
-hidedir builtin aace2fc6fce8bc08221f4edb9a092f5e72b3be91 proc directory hiding
+hidedir builtin 5774236944d674d7d9e7791687254d884790c659 proc directory hiding
 seccomp builtin 074bdc4289c3e4db4640d94cff17c13a7761e060 seccomp filter cache control
 kfile builtin 074bdc4289c3e4db4640d94cff17c13a7761e060 kernel file io with cred override
 mntns builtin 074bdc4289c3e4db4640d94cff17c13a7761e060 mount namespace enter
