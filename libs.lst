@@ -2,7 +2,7 @@
 KallRecon https://github.com/Dere3046/KallRecon.git 60df897e8d09a9b616637f6d101126f71e199f33 kernel symbol recovery
 Type_info https://github.com/Dere3046/Type_info.git b5467a4c3b9d95998d126459ba6f53f263ea4a22 runtime struct layout via BTF
 hidemod https://github.com/Dere3046/hidemod.git ff9a3d5 hide module from module_list
-KernCall https://github.com/Dere3046/KernCall.git c783d152822b16ea40bd0993598f594893d5a1dd syscall channel over ni_syscall
+KernCall https://github.com/Dere3046/KernCall.git da7c95c0fe22e46f372fdf4daf720b8cbb00ccbb syscall channel over ni_syscall
 rwMemory https://github.com/Dere3046/rwMemory.git 40d764ed0114cca6990f06315a2114c0cee71f57 cross process memory rw
 HooKern https://github.com/Dere3046/HooKern.git e2e6b8934973b9f77651a7d89d2958096de88279 kernel hook toolbox
 MountHide https://github.com/Dere3046/MountHide.git 4cfb3a1 mount output hiding
