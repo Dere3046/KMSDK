@@ -358,3 +358,98 @@ struct hk_redir *vc_handle(const char *sym)
 	spin_unlock_irqrestore(&g_vc_list_lock, flags);
 	return redir;
 }
+
+static int vc_remove_entry_locked(struct vc_entry *e)
+{
+	int ret;
+
+	if (READ_ONCE(e->stuck)) {
+		return -EBUSY;
+	}
+	if (!READ_ONCE(e->redir.live) && !READ_ONCE(e->redir.pending)) {
+		ret = 0;
+	} else {
+		WRITE_ONCE(e->removing, true);
+		ret = hk_redir_remove(&e->redir);
+		if (ret) {
+			WRITE_ONCE(e->removing, false);
+		}
+	}
+	if (ret) {
+		if (ret != -EBUSY) {
+			WRITE_ONCE(e->stuck, true);
+		}
+		if (e->sym) {
+			pr_warn("[vendorcompat] remove %s: %d\n", e->sym, ret);
+		} else {
+			pr_warn("[vendorcompat] remove 0x%lx: %d\n",
+				e->redir.addr, ret);
+		}
+		return ret;
+	}
+	vc_list_del(e);
+	WRITE_ONCE(g_vc_active, g_vc_active - 1);
+	kfree(e->sym);
+	kfree(e);
+	return 0;
+}
+
+struct hk_redir *vc_handle_at(unsigned long addr)
+{
+	struct hk_redir *redir = NULL;
+	struct vc_entry *e;
+	unsigned long flags;
+
+	if (!addr) {
+		return NULL;
+	}
+	spin_lock_irqsave(&g_vc_list_lock, flags);
+	list_for_each_entry(e, &g_vc_list, list) {
+		if (e->redir.addr == addr &&
+		    (READ_ONCE(e->redir.live) || READ_ONCE(e->removing) ||
+		     READ_ONCE(e->redir.pending))) {
+			redir = &e->redir;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&g_vc_list_lock, flags);
+	return redir;
+}
+
+int vc_remove(const char *sym)
+{
+	struct vc_entry *e;
+	int ret = -ENOENT;
+
+	if (!sym || !*sym) {
+		return -EINVAL;
+	}
+	mutex_lock(&g_vc_lock);
+	list_for_each_entry_reverse(e, &g_vc_list, list) {
+		if (e->sym && !strcmp(e->sym, sym)) {
+			ret = vc_remove_entry_locked(e);
+			break;
+		}
+	}
+	mutex_unlock(&g_vc_lock);
+	return ret;
+}
+
+int vc_remove_at(unsigned long addr)
+{
+	struct vc_entry *e;
+	int ret = -ENOENT;
+
+	if (!addr) {
+		return -EINVAL;
+	}
+	mutex_lock(&g_vc_lock);
+	list_for_each_entry_reverse(e, &g_vc_list, list) {
+		if (e->redir.addr == addr) {
+			ret = vc_remove_entry_locked(e);
+			break;
+		}
+	}
+	mutex_unlock(&g_vc_lock);
+	return ret;
+}

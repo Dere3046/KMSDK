@@ -77,4 +77,8 @@ const char *vc_route_name(enum vc_route route);
  */
 struct hk_redir *vc_handle(const char *sym);
 
+struct hk_redir *vc_handle_at(unsigned long addr);
+int vc_remove(const char *sym);
+int vc_remove_at(unsigned long addr);
+
 #endif
