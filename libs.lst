@@ -28,4 +28,4 @@ pgtool builtin 566da3f1e692c3e91df8bdb8c4677892036073c9 page table read only ins
 fdwrap builtin 566da3f1e692c3e91df8bdb8c4677892036073c9 cross domain fd bridge
 sulog builtin 729b7f977aafed24fceb9166f0d78ede51cee354 su audit event payload
 vendorcompat builtin 074bdc4289c3e4db4640d94cff17c13a7761e060 vendor compatibility route layer
-kmiguard builtin - arm64 current sysreg kmi entry guard
+kmiguard builtin c1bdb6cf91c6fa8f1e030aa8b19cc022b629a2b9 arm64 current sysreg kmi entry guard
